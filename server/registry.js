@@ -1056,6 +1056,7 @@ export const ACTIONS = [
             blur: num("Soften edges, px"),
             gradient: { type: "object", description: "Gradient fill: {type, x1, y1, x2, y2 | cx, cy, r, stops}" },
             erase: { type: "boolean", description: "Erase along this shape instead of painting" },
+            hard: { type: "boolean", description: "Hard pixel edges with no anti-aliasing, like a pencil (default false)" },
           }, ["kind"]),
         },
         layer: str("Layer id (default active)"),

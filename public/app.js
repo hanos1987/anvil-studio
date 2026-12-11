@@ -18,7 +18,51 @@
   const frame = $("#frame");
 
   const MODE_LABELS = { doc: "Doc", web: "Web", image: "Image", app: "App", "3d": "3D", cad: "CAD" };
-  const TOOL_LABELS = { select: "Select", interact: "Interact", text: "Text", move: "Move", rotate: "Rotate", scale: "Scale", brush: "Brush", measure: "Measure", eraser: "Eraser", fill: "Fill", rect_select: "▭ Select", ellipse_select: "◯ Select", lasso: "Lasso", wand: "Wand", crop: "Crop", eyedropper: "Picker", hand: "Hand" };
+  const TOOL_LABELS = { select: "Select", interact: "Interact", text: "Text", move: "Move", rotate: "Rotate", scale: "Scale", brush: "Brush", measure: "Measure", pencil: "Pencil", eraser: "Eraser", fill: "Fill", rect_select: "▭ Select", ellipse_select: "◯ Select", lasso: "Lasso", wand: "Wand", crop: "Crop", eyedropper: "Picker", hand: "Hand" };
+  // Tool icons: 24×24 line drawings in the text color.
+  const ICONS = {
+    select: '<path d="M6 3l13 8-6 1.6L10 19z"/>',
+    interact: '<path d="M9 11V5a2 2 0 0 1 4 0v5m0-1a2 2 0 0 1 4 0v2m0-1a2 2 0 0 1 4 0v4a6 6 0 0 1-6 6h-2a6 6 0 0 1-5-3l-2.5-4a1.6 1.6 0 0 1 2.7-1.7L9 14"/>',
+    move: '<path d="M12 3v18M3 12h18M12 3l-3 3m3-3 3 3m-3 15-3-3m3 3 3-3M3 12l3-3m-3 3 3 3m15-3-3-3m3 3-3 3"/>',
+    rotate: '<path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v4h-4"/>',
+    scale: '<rect x="3" y="11" width="10" height="10" rx="1"/><path d="M13 3h8v8M21 3l-8 8"/>',
+    brush: '<path d="M20 3.5 21.5 5 12 14.5 9.5 12z"/><path d="M9.5 12C6.5 12 5 14 5 16c0 1.6-1 2.6-2.5 3 3.5 1.5 8.5.5 9.5-4.5"/>',
+    pencil: '<path d="M16 3.5l4.5 4.5L8 20.5H3.5V16z"/><path d="M13.5 6l4.5 4.5"/>',
+    eraser: '<path d="M9 20h11"/><path d="M4.4 15.6 13.6 6.4a2 2 0 0 1 2.8 0l3.2 3.2a2 2 0 0 1 0 2.8L12 20H8.8z"/><path d="M9 11l5 5"/>',
+    fill: '<path d="M4 11.5 11.5 4 19 11.5 11.5 19z"/><path d="M4 11.5h15"/><path d="M21 15.5s1.2 1.6 1.2 2.6a1.2 1.2 0 0 1-2.4 0c0-1 1.2-2.6 1.2-2.6z"/>',
+    rect_select: '<rect x="4" y="5" width="16" height="14" stroke-dasharray="3 2.5"/>',
+    ellipse_select: '<ellipse cx="12" cy="12" rx="8.5" ry="7" stroke-dasharray="3 2.5"/>',
+    lasso: '<path d="M12 4c5 0 8.5 2.4 8.5 5.4S16.5 15 12 15 3.5 12.4 3.5 9.4 7 4 12 4z" stroke-dasharray="3 2.5"/><path d="M7.5 14c-1.5 1.5-.8 3.2 1.2 3s1.8 2 .3 3.5"/>',
+    wand: '<path d="M4 20 15 9"/><path d="M15 9l2-2"/><path d="M17 2.5V5M21.5 7H19M20.2 3.8l-1.6 1.6M13 3.5l.6 1.7M20.5 11l-1.7-.6"/>',
+    crop: '<path d="M6 2v16h16"/><path d="M2 6h16v16"/>',
+    text: '<path d="M5 5h14M12 5v14M9 19h6"/>',
+    eyedropper: '<path d="M14 4.5l5.5 5.5"/><path d="M16.8 2.7a2.2 2.2 0 0 1 3.1 0l1.4 1.4a2.2 2.2 0 0 1 0 3.1L18 10.5 13.5 6z"/><path d="M15.5 8.5 6 18l-2.5 2.5 2.5-2.5"/><path d="M6 18l-1-3"/>',
+    hand: '<path d="M8 13V6a1.5 1.5 0 0 1 3 0v5m0-6.5a1.5 1.5 0 0 1 3 0V11m0-5a1.5 1.5 0 0 1 3 0v6m0-2.5a1.5 1.5 0 0 1 3 0V15a6 6 0 0 1-6 6h-1a6 6 0 0 1-5-2.7l-2.8-4.5a1.5 1.5 0 0 1 2.4-1.8L8 13"/>',
+    measure: '<path d="M3 17 17 3l4 4L7 21z"/><path d="M7 13l2 2M10 10l2 2M13 7l2 2"/>',
+  };
+  const TOOL_KEYS = { "3d": { select: "Q", move: "W", rotate: "E", scale: "R" }, image: { move: "V", brush: "B", pencil: "N", eraser: "E", fill: "G", rect_select: "M", ellipse_select: "Shift+M", lasso: "L", wand: "W", crop: "C", text: "T", eyedropper: "I", hand: "H or hold Space" } };
+  const TOOL_NAMES = { select: "Select", interact: "Interact", text: "Text", move: "Move", rotate: "Rotate", scale: "Scale", brush: "Brush", pencil: "Pencil (hard edges)", eraser: "Eraser", fill: "Paint bucket", rect_select: "Rectangle select", ellipse_select: "Ellipse select", lasso: "Lasso select", wand: "Magic wand", crop: "Crop", eyedropper: "Color picker", hand: "Hand (pan)", measure: "Measure" };
+  const icon = (name) => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || '<circle cx="12" cy="12" r="6"/>'}</svg>`;
+  const RAIL_BREAKS = { image: ["move", "fill", "wand", "text"], "3d": ["select"] }; // a thin line after these
+  function railButtons(mode, tools, current) {
+    return tools
+      .map((t) => {
+        const key = TOOL_KEYS[mode]?.[t];
+        const sep = RAIL_BREAKS[mode]?.includes(t) ? `<span class="sep"></span>` : "";
+        return `<button data-tool="${t}" class="${t === current ? "on" : ""}" title="${esc(TOOL_NAMES[t] || t)}${key ? ` (${key})` : ""}" aria-label="${esc(TOOL_NAMES[t] || t)}">${icon(t)}</button>${sep}`;
+      })
+      .join("");
+  }
+  // Switch tools here at once; the PC hears about it right after.
+  function pickTool(t) {
+    if (S?.tools?.includes(t) && S.tool !== t) render({ ...S, tool: t });
+    return act("set_tool", { tool: t });
+  }
+  // Panes with edits still on their way to the PC (Image mode) finish them before an undo.
+  const undoWaits = [];
+  const settle = async () => {
+    for (const fn of undoWaits) await fn();
+  };
   const PLACEHOLDERS = {
     app: ["App mode", "A live app builder: the same page tools as Web mode, plus a running app preview and its logs. Coming after Web mode settles."],
     cad: ["CAD mode", "Parametric parts on the OpenCascade kernel (CadQuery or build123d, or FreeCAD headless). STEP and IGES in and out, STL out. Click a face and ask for a fillet."],
@@ -107,7 +151,11 @@
     $("#modes").innerHTML = state.modes
       .map((m) => `<button data-mode="${m}" class="${m === state.mode ? "on" : ""} ${["doc", "web", "image", "3d"].includes(m) ? "" : "soon"}">${MODE_LABELS[m]}</button>`)
       .join("");
-    $("#tools").innerHTML = state.tools.map((t) => `<button data-tool="${t}" class="${t === state.tool ? "on" : ""}">${TOOL_LABELS[t] || t}</button>`).join("");
+    // Image and 3D keep their tools in a rail beside the canvas; the rest use the top bar.
+    const railMode = state.mode === "image" || state.mode === "3d";
+    $("#tools").classList.toggle("hidden", railMode);
+    if (!railMode) $("#tools").innerHTML = state.tools.map((t) => `<button data-tool="${t}" class="${t === state.tool ? "on" : ""}">${TOOL_LABELS[t] || t}</button>`).join("");
+    $("#rail3d").innerHTML = state.mode === "3d" ? railButtons("3d", state.tools, state.tool) : "";
     $("#undo").disabled = !state.canUndo;
     $("#redo").disabled = !state.canRedo;
     $("#model").value = state.pm.model;
@@ -424,16 +472,27 @@
 
   // ---------- top bar ----------
   $("#modes").addEventListener("click", (e) => e.target.dataset.mode && act("set_mode", { mode: e.target.dataset.mode }));
-  $("#tools").addEventListener("click", (e) => e.target.dataset.tool && act("set_tool", { tool: e.target.dataset.tool }));
-  $("#undo").onclick = () => act("undo");
-  $("#redo").onclick = () => act("redo");
+  $("#tools").addEventListener("click", (e) => e.target.dataset.tool && pickTool(e.target.dataset.tool));
+  $("#rail3d").addEventListener("click", (e) => {
+    const t = e.target.closest("[data-tool]")?.dataset.tool;
+    if (t) pickTool(t);
+  });
+  // 3D tool keys, like Unity: Q select, W move, E rotate, R scale (not while playing or typing).
+  document.addEventListener("keydown", (e) => {
+    if (S?.mode !== "3d" || e.ctrlKey || e.metaKey || e.altKey || $("#viewport").classList.contains("playing")) return;
+    if (e.target.closest?.("input, textarea, select, [contenteditable='true']")) return;
+    const t = { q: "select", w: "move", e: "rotate", r: "scale" }[e.key.toLowerCase()];
+    if (t && S.tools.includes(t) && t !== S.tool) pickTool(t);
+  });
+  $("#undo").onclick = () => settle().then(() => act("undo"));
+  $("#redo").onclick = () => settle().then(() => act("redo"));
   $("#model").onchange = () => act("set_pm_model", { model: $("#model").value });
   $("#effort").onchange = () => act("set_pm_model", { effort: $("#effort").value });
   document.addEventListener("keydown", (e) => {
     const typing = ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
     if (typing || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z") return;
     e.preventDefault();
-    act(e.shiftKey ? "redo" : "undo");
+    settle().then(() => act(e.shiftKey ? "redo" : "undo"));
   });
 
 
@@ -764,7 +823,7 @@
     pointer = p;
     renderPointer();
   }
-  window.AnvilStudio = { act, toast, setPointer, getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
+  window.AnvilStudio = { act, toast, setPointer, railButtons, pickTool, beforeUndo: (fn) => undoWaits.push(fn), getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
 
   // Backend on the backend machine: show whether it's reachable.
   fetch("api/info")

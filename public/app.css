@@ -300,9 +300,30 @@ body.mv-open { overflow: hidden; }
 .im-options input[type=range] { width: 110px; }
 .im-options input[type=number] { width: 64px; background: var(--panel2); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; }
 .im-options b { font-weight: 500; min-width: 34px; color: var(--muted); }
-.im-colors { position: relative; gap: 2px !important; }
-.im-colors input[type=color] { width: 28px; height: 24px; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: none; cursor: pointer; }
-.im-colors button { background: none; border: 0; cursor: pointer; color: var(--muted); padding: 0 4px; }
+.im-tname { font-weight: 600; min-width: 90px; color: var(--text); }
+/* Tool rails: a column of icon buttons beside the canvas (Image) or over it (3D) */
+.toolrail { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 4px; background: var(--panel); }
+.toolrail button[data-tool] { width: 34px; height: 34px; display: grid; place-items: center; background: none; border: 1px solid transparent; border-radius: 7px; color: var(--muted); cursor: pointer; padding: 0; }
+.toolrail button[data-tool]:hover { background: var(--panel2); color: var(--text); }
+.toolrail button[data-tool].on { background: var(--accent); color: #111; border-color: var(--accent); }
+.toolrail button[data-tool] svg { pointer-events: none; }
+.toolrail .sep { width: 22px; height: 1px; background: var(--line); margin: 3px 0; }
+.im-rail { width: 44px; border-right: 1px solid var(--line); overflow-y: auto; scrollbar-width: none; }
+#im-tools { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+#tab-image:not(.im-has) .im-rail { display: none; }
+.swatches { position: relative; width: 38px; height: 46px; margin-top: 10px; flex: none; }
+.swatches .sw { position: absolute; width: 22px; height: 22px; border: 2px solid var(--panel); outline: 1px solid var(--line); border-radius: 3px; cursor: pointer; }
+.swatches .sw input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; border: 0; padding: 0; }
+.swatches .fg { left: 2px; top: 2px; z-index: 2; }
+.swatches .bg { left: 13px; top: 13px; z-index: 1; }
+.swatches .sw-swap { position: absolute; right: -2px; top: -2px; background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 11px; padding: 0; }
+.swatches .sw-reset { position: absolute; left: 0; bottom: -2px; width: 14px; height: 12px; background: none; border: 0; padding: 0; cursor: pointer; }
+.swatches .sw-reset span { position: absolute; width: 7px; height: 7px; border: 1px solid var(--muted); }
+.swatches .sw-reset span:first-child { left: 0; top: 0; background: #000; z-index: 1; }
+.swatches .sw-reset span:last-child { left: 4px; top: 4px; background: #fff; }
+#tab-image.im-saving .im-zoom::after { content: "saving…"; color: var(--muted); margin-left: 6px; }
+#rail3d { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); z-index: 5; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.35); }
+#rail3d:empty, #viewport.playing #rail3d { display: none; }
 .im-body { flex: 1; min-height: 0; display: flex; }
 .im-stage { flex: 1; position: relative; overflow: hidden; background: #2a2a30; outline: none; cursor: crosshair; touch-action: none; }
 .im-stage[data-tool=hand], .im-stage.panning { cursor: grab; }

@@ -13,7 +13,7 @@ export const MODES = ["doc", "web", "image", "app", "3d", "cad"];
 export const TOOLS = {
   doc: ["text"],
   web: ["select", "interact", "text"],
-  image: ["move", "brush", "eraser", "fill", "rect_select", "ellipse_select", "lasso", "wand", "crop", "text", "eyedropper", "hand"],
+  image: ["move", "brush", "pencil", "eraser", "fill", "rect_select", "ellipse_select", "lasso", "wand", "crop", "text", "eyedropper", "hand"],
   app: ["select", "interact"],
   "3d": ["select", "move", "rotate", "scale"],
   cad: ["select", "measure"],

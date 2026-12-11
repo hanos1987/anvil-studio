@@ -43,17 +43,22 @@ const gizmo = new TransformControls(camera, renderer.domElement);
 const gizmoHelper = gizmo.getHelper();
 scene.add(gizmoHelper);
 gizmo.addEventListener("dragging-changed", (e) => (orbit.enabled = !e.value));
-// One drag = one history step.
+// One drag = one history step. The object stays where you left it while the
+// PC saves it, even if an older state arrives in between.
+const pendingXform = new Set();
+let localSel = null; // an object you just clicked, before the PC confirms it
 gizmo.addEventListener("mouseUp", () => {
   const o = gizmo.object;
   if (!o) return;
   const r = (n) => Math.round(n * 1000) / 1000;
+  const id = o.userData.id;
+  pendingXform.add(id);
   studio.act("scene_update", {
     id: o.userData.id,
     position: o.position.toArray().map(r),
     rotation: [o.rotation.x, o.rotation.y, o.rotation.z].map((a) => r(a / DEG)),
     scale: o.scale.toArray().map(r),
-  });
+  }).finally(() => pendingXform.delete(id));
 });
 
 const selBox = new THREE.Box3Helper(new THREE.Box3(), 0xf0a33c);
@@ -144,7 +149,7 @@ function sync(S) {
       nodes.set(o.id, entry);
     }
     const n = entry.node;
-    if (gizmo.object !== n || !gizmo.dragging) {
+    if ((gizmo.object !== n || !gizmo.dragging) && !pendingXform.has(o.id)) {
       n.position.fromArray(o.position);
       n.rotation.set(o.rotation[0] * DEG, o.rotation[1] * DEG, o.rotation[2] * DEG, "XYZ");
       n.scale.fromArray(o.scale);
@@ -159,7 +164,8 @@ function sync(S) {
       nodes.delete(id);
     }
   }
-  const sel = S.selected3d && nodes.get(S.selected3d)?.node;
+  const selId = localSel ?? S.selected3d;
+  const sel = selId && nodes.get(selId)?.node;
   const mode = { move: "translate", rotate: "rotate", scale: "scale" }[S.tool];
   if (sel && mode && S.mode === "3d" && !play.on) {
     if (gizmo.object !== sel) gizmo.attach(sel);
@@ -170,7 +176,8 @@ function sync(S) {
 
 function refreshSelection() {
   const S = studio.getState();
-  const sel = S?.selected3d && nodes.get(S.selected3d)?.node;
+  const id = localSel ?? S?.selected3d;
+  const sel = id && nodes.get(id)?.node;
   selBox.visible = !!sel;
   if (sel) selBox.box.setFromObject(sel);
 }
@@ -186,13 +193,19 @@ renderer.domElement.addEventListener("pointerup", (e) => {
   const r = renderer.domElement.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
   const hit = ray.intersectObjects([...nodes.values()].map((x) => x.node), true)[0];
-  if (!hit) return studio.act("scene_select", { id: "" });
+  if (!hit) {
+    localSel = "";
+    sync(studio.getState());
+    return studio.act("scene_select", { id: "" }).finally(() => localSel === "" && (localSel = null));
+  }
   let n = hit.object;
   while (n && !n.userData.id) n = n.parent;
   if (!n) return;
   const id = n.userData.id;
   const normal = hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).toArray() : null;
-  studio.act("scene_select", { id });
+  localSel = id; // show the pick now; the PC follows
+  sync(studio.getState());
+  studio.act("scene_select", { id }).finally(() => localSel === id && (localSel = null));
   studio.setPointer({ kind: "3d", id, point: hit.point.toArray(), normal, label: `${id} "${n.name}"` });
 });
 

@@ -130,6 +130,7 @@
     }
     finish() {
       const files = {};
+      const canvases = {}; // the PNGs' canvases, so this tab needn't download them again
       for (const id of this.changed) {
         const l = this.doc.layers.find((x) => x.id === id);
         if (!l) continue;
@@ -149,12 +150,18 @@
           l.y += bb.y;
         }
         files[id] = out.toDataURL("image/png");
+        canvases[id] = out;
         l.file = `new:${id}`;
         l.w = out.width;
         l.h = out.height;
       }
-      if (this._selFresh && this.sel && this.doc.selection?.kind === "mask") files.__sel = this.sel.toDataURL("image/png");
-      return { doc: this.doc, files, info: this.info };
+      if (this._selFresh && this.sel && this.doc.selection?.kind === "mask") {
+        files.__sel = this.sel.toDataURL("image/png");
+        canvases.__sel = this.sel;
+      }
+      const out = { doc: this.doc, files, info: this.info };
+      Object.defineProperty(out, "canvases", { value: canvases }); // not sent with the JSON
+      return out;
     }
   }
 
@@ -794,8 +801,28 @@
     },
     async draw(work, a) {
       const l = a.new_layer ? work.newLayer(a.new_layer) : work.layer(a.layer);
-      await paint(work, l, (g) => {
-        for (const s of a.shapes || []) drawShape(g, s);
+      await paint(work, l, (g, copy) => {
+        for (const s of a.shapes || []) {
+          if (!s.hard) {
+            drawShape(g, s);
+            continue;
+          }
+          // Pencil: draw solid, then snap every pixel to fully on or off.
+          const t = canvas(copy.width, copy.height);
+          const tg = ctx2d(t);
+          tg.translate(-l.x, -l.y);
+          drawShape(tg, { ...s, erase: false, blur: 0, opacity: 1 });
+          tg.setTransform(1, 0, 0, 1, 0, 0);
+          const id = tg.getImageData(0, 0, t.width, t.height), d = id.data;
+          for (let i = 3; i < d.length; i += 4) d[i] = d[i] >= 128 ? 255 : 0;
+          tg.putImageData(id, 0, 0);
+          g.save();
+          g.setTransform(1, 0, 0, 1, 0, 0);
+          g.globalAlpha = clamp(num(s.opacity, 1), 0, 1);
+          if (s.erase) g.globalCompositeOperation = "destination-out";
+          g.drawImage(t, 0, 0);
+          g.restore();
+        }
       });
       work.info = `Drew ${a.shapes.length} shape${a.shapes.length === 1 ? "" : "s"} on ${l.id} "${l.name}".`;
     },
@@ -992,5 +1019,15 @@
     return finish ? work.finish() : work;
   }
 
-  window.AnvilImage = { apply, composite, loadFile, Work, selectionCanvas, shapePath, alphaBox, parseColor, canvas, ctx2d, curveLut };
+  // Run one op on a working copy the caller already has (the editor's local edits).
+  async function run(work, op, args = {}) {
+    const fn = OPS[op];
+    if (!fn || op === "new" || op === "open") throw new Error(`Can't run ${op} locally.`);
+    await fn(work, args);
+    return work;
+  }
+  // A canvas this tab already has for a stored layer file.
+  const seed = (file, c) => file && c && !String(file).startsWith("new:") && cache.set(file, Promise.resolve(c));
+
+  window.AnvilImage = { apply, run, seed, copy: copyOf, composite, loadFile, Work, selectionCanvas, shapePath, alphaBox, parseColor, canvas, ctx2d, curveLut };
 })();

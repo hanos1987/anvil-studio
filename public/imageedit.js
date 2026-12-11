@@ -1,7 +1,8 @@
 // Image mode's screen: canvas, tools, layers panel, menus and dialogs.
-// Every edit goes through the same registry commands the PM uses (act), so
-// each one is a named, undoable step. The pixel work itself is imageengine.js,
-// which the server also calls on for the PM's commands.
+// Your own edits run here first, on the canvas, so they show at once; then they
+// go to the backend machine in the background as named, undoable steps, one at a time.
+// The PM's edits come the other way, with the state. The pixel work itself is
+// imageengine.js, which the server also calls on for the PM's commands.
 (() => {
   const A = window.AnvilStudio, E = window.AnvilImage;
   if (!A || !E) return;
@@ -21,6 +22,13 @@
     <div class="im-menubar" id="im-menus"></div>
     <div class="im-options" id="im-options"></div>
     <div class="im-body">
+      <div class="im-rail toolrail" id="im-rail"><div id="im-tools"></div>
+        <div class="swatches">
+          <label class="sw fg" id="im-sw1" title="Foreground color (click to change)"><input type="color" id="im-c1"></label>
+          <label class="sw bg" id="im-sw2" title="Background color (click to change)"><input type="color" id="im-c2"></label>
+          <button class="sw-swap" id="im-swap" title="Swap colors (X)">⇄</button>
+          <button class="sw-reset" id="im-reset" title="Black and white (D)"><span></span><span></span></button>
+        </div></div>
       <div class="im-stage" id="im-stage" tabindex="0">
         <div class="im-board" id="im-board"><canvas id="im-canvas"></canvas></div>
         <canvas class="im-over" id="im-over"></canvas>
@@ -48,13 +56,144 @@
   let cropBox = null;
   let space = false;
   let lastPos = null;
+  let drawN = 0;
+  let ghost = null; // the stroke you just drew, kept on top until its pixels show
 
-  // ---------- server calls ----------
+  // ---------- edits: here first, then the backend machine ----------
+  // These commands run on this tab's own copy at once (the same engine ops the
+  // server would ask a tab for), then get saved in order in the background.
+  const LOCAL = {
+    image_draw: ["draw", (a) => `Draw ${a.shapes.length} shape${a.shapes.length === 1 ? "" : "s"}`],
+    image_fill: ["fill", (a) => (a.clear ? "Clear" : `Fill ${a.color}`)],
+    image_select: ["select", (a) => `Select ${a.kind}${a.mode && a.mode !== "replace" ? ` (${a.mode})` : ""}`],
+    image_text: ["text", (a) => `Text "${String(a.text).slice(0, 30)}"`],
+    image_adjust: ["adjust", (a) => `Adjust ${a.kind.replace(/_/g, " ")}`],
+    image_filter: ["filter", (a) => `Filter ${a.kind}`],
+    image_transform: ["transform", (a) => `Transform ${a.kind.replace(/_/g, " ")}`],
+  };
+  let head = null; // {doc, cv: Map(layer id -> canvas), sel}: what you see while edits are on their way
+  let confirmed = null, confirmedRev = -1; // the picture as the PC has it
+  const queue = []; // edits waiting to be saved: {label, op, args}
+  let pumping = null;
+  let selStamp = 0;
+  const saving = (on) => pane.classList.toggle("im-saving", on);
+
+  // Plain shape selections stay shapes (crisp outline, nothing to upload), as on the server.
+  async function runOp(w, op, a) {
+    const simple = op === "select" && (a.mode || "replace") === "replace" && ["rect", "ellipse", "lasso", "all", "none"].includes(a.kind);
+    const flip = op === "select" && a.kind === "invert" && w.doc.selection && w.doc.selection.kind !== "mask";
+    if (!simple && !flip) return E.run(w, op, a);
+    const d = w.doc;
+    if (a.kind === "none") d.selection = null;
+    else if (a.kind === "all") d.selection = { kind: "rect", x: 0, y: 0, w: d.width, h: d.height };
+    else if (a.kind === "invert") d.selection = { ...d.selection, invert: !d.selection.invert };
+    else if (a.kind === "lasso") d.selection = { kind: "lasso", points: a.points };
+    else d.selection = { kind: a.kind, x: a.x, y: a.y, w: a.w, h: a.h };
+    w.sel = undefined; // worked out again from the shape when needed
+    return w;
+  }
+  // A working copy on top of what's on screen, with one op run on it.
+  async function workOn(op, args) {
+    const base = head || { doc: img, cv: new Map(), sel: undefined };
+    const w = new E.Work(base.doc);
+    for (const [id, c] of base.cv) w.cv.set(id, E.copy(c));
+    if (base.sel !== undefined) w.sel = base.sel && E.copy(base.sel);
+    await runOp(w, op, args);
+    return w;
+  }
+  // One at a time, each on top of the last, however fast you go.
+  let editing = Promise.resolve();
+  function edit(label, op, args) {
+    const p = editing.then(() => editNow(label, op, args));
+    editing = p.catch(() => {});
+    return p;
+  }
+  async function editNow(label, op, args) {
+    if (!img) return;
+    let w;
+    try {
+      w = await workOn(op, args);
+    } catch (err) {
+      return A.toast(err.message);
+    }
+    const cv = new Map(head?.cv || []);
+    for (const [id, c] of w.cv) cv.set(id, c);
+    for (const id of cv.keys()) if (!w.doc.layers.some((l) => l.id === id)) cv.delete(id);
+    selStamp += op === "select" ? 1 : 0;
+    head = { doc: w.doc, cv, sel: w.sel, selStamp };
+    queue.push({ label, op, args });
+    pump();
+    await show(w.doc);
+  }
+  // Save waiting edits one by one. Each is redone on the PC's latest copy, so
+  // a PM edit that landed meanwhile is kept, not overwritten.
+  function pump() {
+    if (pumping) return pumping;
+    saving(true);
+    pumping = (async () => {
+      while (queue.length) {
+        const job = queue[0];
+        let done = false;
+        for (let tries = 0; tries < 6 && !done; tries++) {
+          let r;
+          try {
+            if (!confirmed) throw new Error("the picture was closed");
+            const w = new E.Work(confirmed);
+            await runOp(w, job.op, job.args);
+            r = w.finish();
+          } catch (err) {
+            A.toast(`Couldn't save "${job.label}": ${err.message}`);
+            break;
+          }
+          let res;
+          try {
+            const http = await fetch("api/image/commit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ label: job.label, doc: r.doc, files: r.files, base: confirmed }) });
+            res = { status: http.status, j: await http.json().catch(() => ({})) };
+          } catch (err) {
+            res = { status: 0, j: { error: err.message } };
+          }
+          if (res.status === 200) {
+            const im = res.j.image;
+            for (const [id, c] of Object.entries(r.canvases || {})) E.seed(id === "__sel" ? im?.selection?.file : im?.layers.find((l) => l.id === id)?.file, c);
+            setConfirmed(im, res.j.rev);
+            done = true;
+          } else if (res.status === 409) setConfirmed(res.j.image, res.j.rev);
+          else if (res.status === 0 || res.status >= 500) await new Promise((ok) => setTimeout(ok, 500 * (tries + 1)));
+          else {
+            A.toast(res.j.error || `Couldn't save "${job.label}".`);
+            break;
+          }
+        }
+        queue.shift();
+      }
+      // Everything is saved: show the PC's copy (it looks the same).
+      pumping = null;
+      head = null;
+      saving(false);
+      show(confirmed);
+    })();
+    return pumping;
+  }
+  function setConfirmed(im, rev) {
+    confirmed = im || null;
+    if (typeof rev === "number") confirmedRev = rev;
+  }
+  const idle = async () => {
+    await editing;
+    while (pumping) await pumping;
+  };
+  A.beforeUndo?.(idle);
+
   async function run(name, input, quiet) {
+    if (LOCAL[name] && img) {
+      const [op, label] = LOCAL[name];
+      return edit(label(input), op, input);
+    }
     if (busy && !quiet) return A.toast("Still working on the last edit…");
     busy = true;
     stage.classList.add("busy");
     try {
+      await idle(); // structure changes wait for your strokes to be saved first
       return await A.act(name, input);
     } finally {
       busy = false;
@@ -73,7 +212,9 @@
     const override = moveOffset
       ? (l) => (l.id === moveOffset.id ? { x: l.x + moveOffset.dx, y: l.y + moveOffset.dy } : null)
       : null;
-    const c = await E.composite(previewWork?.doc || img, { work: previewWork, override });
+    const n = ++drawN;
+    const c = await E.composite(previewWork?.doc || img, { work: previewWork || head, override });
+    if (n !== drawN) return; // a newer picture is on its way
     g.clearRect(0, 0, cv.width, cv.height);
     g.drawImage(c, 0, 0);
     drawOverlay();
@@ -106,10 +247,13 @@
 
   // ---------- the overlay: selection, crop box, brush ring, stroke preview ----------
   let selEdge = { key: "", canvas: null };
+  // A mask made here and not saved yet has no file: use this tab's own canvas.
+  const selKey = (sel) => (String(sel.file).startsWith("new:") ? `local${head?.selStamp}` : sel.file + (sel.invert ? "i" : ""));
   async function maskEdges(sel) {
-    const key = sel.file + (sel.invert ? "i" : "");
+    const key = selKey(sel);
     if (selEdge.key === key) return selEdge.canvas;
-    const m = await E.selectionCanvas(img);
+    const m = String(sel.file).startsWith("new:") ? head?.sel || null : await E.selectionCanvas(img);
+    if (!m) return null;
     const w = m.width, h = m.height;
     const d = m.getContext("2d").getImageData(0, 0, w, h).data;
     const out = E.canvas(w, h);
@@ -160,7 +304,7 @@
     const sel = img.selection;
     if (sel && !previewWork) {
       if (sel.kind === "mask") {
-        if (selEdge.key === sel.file + (sel.invert ? "i" : "")) {
+        if (selEdge.key === selKey(sel)) {
           og.save();
           og.imageSmoothingEnabled = false;
           og.drawImage(selEdge.canvas, x0, y0, img.width * view.z, img.height * view.z);
@@ -171,6 +315,7 @@
         if (sel.invert) antsPath(new Path2D(`M0 0H${img.width}V${img.height}H0Z`));
       }
     }
+    if (ghost?.preview && ghost !== drag) ghost.preview(og, antsPath);
     if (drag?.preview) drag.preview(og, antsPath);
     if (cropBox) {
       const [a, b] = toScreen(cropBox.x, cropBox.y);
@@ -188,7 +333,7 @@
       og.fillText(`${Math.round(cropBox.w)}×${Math.round(cropBox.h)}  Enter to crop`, a + 4, b - 6 > 12 ? b - 6 : b + 16);
     }
     const t = tool();
-    if (lastPos && (t === "brush" || t === "eraser")) {
+    if (lastPos && (t === "brush" || t === "eraser" || t === "pencil")) {
       og.strokeStyle = "rgba(255,255,255,0.8)";
       og.setLineDash([]);
       og.beginPath();
@@ -212,15 +357,13 @@
   function renderOptions() {
     const t = tool();
     const sizeTools = ["brush", "eraser"];
-    const parts = [
-      `<label class="im-colors" title="Colors (X swaps)"><input type="color" id="im-c1" value="${opt.color}"><input type="color" id="im-c2" value="${opt.color2}"><button id="im-swap" title="Swap colors (X)">⇄</button></label>`,
-    ];
-    if (sizeTools.includes(t))
-      parts.push(
-        `<label>Size <input type="range" min="1" max="400" value="${opt.size}" data-o="size"><b>${opt.size}</b></label>`,
-        `<label>Hardness <input type="range" min="0" max="1" step="0.05" value="${opt.hardness}" data-o="hardness"><b>${Math.round(opt.hardness * 100)}%</b></label>`,
-        `<label>Opacity <input type="range" min="0.05" max="1" step="0.05" value="${opt.opacity}" data-o="opacity"><b>${Math.round(opt.opacity * 100)}%</b></label>`,
-      );
+    const NAMES = { move: "Move", brush: "Brush", pencil: "Pencil", eraser: "Eraser", fill: "Paint bucket", rect_select: "Rectangle select", ellipse_select: "Ellipse select", lasso: "Lasso", wand: "Magic wand", crop: "Crop", text: "Text", eyedropper: "Color picker", hand: "Hand" };
+    const parts = [`<span class="im-tname">${NAMES[t] || ""}</span>`];
+    if (sizeTools.includes(t) || t === "pencil") parts.push(`<label>Size <input type="range" min="1" max="400" value="${opt.size}" data-o="size"><b>${opt.size}</b></label>`);
+    if (sizeTools.includes(t)) parts.push(`<label>Hardness <input type="range" min="0" max="1" step="0.05" value="${opt.hardness}" data-o="hardness"><b>${Math.round(opt.hardness * 100)}%</b></label>`);
+    if (sizeTools.includes(t) || t === "pencil") parts.push(`<label>Opacity <input type="range" min="0.05" max="1" step="0.05" value="${opt.opacity}" data-o="opacity"><b>${Math.round(opt.opacity * 100)}%</b></label>`);
+    if (t === "pencil") parts.push(`<span class="hint">Hard pixel edges, no smoothing.</span>`);
+    if (t === "hand") parts.push(`<span class="hint">Drag to pan. Hold Space with any tool. Wheel zooms.</span>`);
     if (t === "fill" || t === "wand") parts.push(`<label>Tolerance <input type="range" min="0" max="255" value="${opt.tolerance}" data-o="tolerance"><b>${opt.tolerance}</b></label>`);
     if (["rect_select", "ellipse_select", "lasso", "wand"].includes(t)) parts.push(`<span class="hint">Shift adds, Alt takes away. Ctrl+D clears.</span>`);
     if (t === "text") parts.push(`<label>Size <input type="number" min="4" max="1000" value="${opt.font}" data-o="font"></label><span class="hint">Click where the text goes.</span>`);
@@ -229,10 +372,35 @@
     if (t === "eyedropper") parts.push(`<span class="hint">Click to pick a color. Alt picks the second one.</span>`);
     $("#im-options").innerHTML = parts.join("");
   }
-  $("#im-options").addEventListener("input", (e) => {
-    const k = e.target.dataset.o;
+  // ---------- the tool rail and color swatches ----------
+  let railKey = "";
+  function renderRail() {
+    const key = S?.mode === "image" ? `${S.tools.join()}|${S.tool}` : "";
+    if (key === railKey || !A.railButtons) return;
+    railKey = key;
+    $("#im-tools").innerHTML = key ? A.railButtons("image", S.tools, S.tool) : "";
+  }
+  function paintSwatches() {
+    $("#im-sw1").style.background = opt.color;
+    $("#im-sw2").style.background = opt.color2;
+    $("#im-c1").value = opt.color;
+    $("#im-c2").value = opt.color2;
+  }
+  paintSwatches();
+  $("#im-rail").addEventListener("click", (e) => {
+    const t = e.target.closest("[data-tool]")?.dataset.tool;
+    if (t) return A.pickTool ? A.pickTool(t) : A.act("set_tool", { tool: t });
+    if (e.target.closest("#im-swap")) swapColors();
+    if (e.target.closest("#im-reset")) resetColors();
+  });
+  $("#im-rail").addEventListener("input", (e) => {
     if (e.target.id === "im-c1") opt.color = e.target.value;
     if (e.target.id === "im-c2") opt.color2 = e.target.value;
+    saveOpt();
+    paintSwatches();
+  });
+  $("#im-options").addEventListener("input", (e) => {
+    const k = e.target.dataset.o;
     if (k) {
       opt[k] = Number(e.target.value);
       const b = e.target.nextElementSibling;
@@ -242,14 +410,19 @@
     drawOverlay();
   });
   $("#im-options").addEventListener("click", (e) => {
-    if (e.target.id === "im-swap") swapColors();
     if (e.target.id === "im-crop-go") applyCrop();
     if (e.target.id === "im-crop-x") (cropBox = null), renderOptions(), drawOverlay();
   });
   function swapColors() {
     [opt.color, opt.color2] = [opt.color2, opt.color];
     saveOpt();
-    renderOptions();
+    paintSwatches();
+  }
+  function resetColors() {
+    opt.color = "#000000";
+    opt.color2 = "#ffffff";
+    saveOpt();
+    paintSwatches();
   }
   function applyCrop() {
     if (!cropBox || cropBox.w < 1 || cropBox.h < 1) return;
@@ -328,8 +501,8 @@
       ["Close image", () => run("image_close")],
     ],
     Edit: [
-      ["Undo  Ctrl+Z", () => A.act("undo")],
-      ["Redo  Ctrl+Shift+Z", () => A.act("redo")],
+      ["Undo  Ctrl+Z", () => idle().then(() => A.act("undo"))],
+      ["Redo  Ctrl+Shift+Z", () => idle().then(() => A.act("redo"))],
       "-",
       ["Fill selection with color", () => run("image_fill", { color: opt.color })],
       ["Clear selection  Del", () => run("image_fill", { clear: true })],
@@ -443,7 +616,7 @@
       }
       try {
         const [op, args] = preview(values());
-        const w = await E.apply(op, args, img, { finish: false });
+        const w = await workOn(op, args);
         if (n !== pending) return;
         previewWork = w;
         redraw();
@@ -520,7 +693,7 @@
       clearTimeout(t);
       t = setTimeout(async () => {
         const n = ++pending;
-        const w = await E.apply("adjust", { kind: "curves", points: pts }, img, { finish: false }).catch((e) => A.toast(e.message));
+        const w = await workOn("adjust", { kind: "curves", points: pts }).catch((e) => A.toast(e.message));
         if (w && n === pending) (previewWork = w), redraw();
       }, 60);
     };
@@ -602,26 +775,29 @@
       return;
     }
     if (busy) return;
-    if (t === "brush" || t === "eraser") {
+    if (t === "brush" || t === "eraser" || t === "pencil") {
       const layer = img.layers.find((l) => l.id === img.active);
       if (!layer) return A.toast("Add a layer first.");
       if (layer.locked) return A.toast(`Layer "${layer.name}" is locked.`);
-      drag = { kind: "stroke", erase: t === "eraser", points: [[p.x, p.y]] };
-      drag.preview = (o) => {
+      // The line shows on top as you draw, and stays until its pixels are on the canvas.
+      const d = { kind: "stroke", erase: t === "eraser", hard: t === "pencil", points: [[p.x, p.y]], size: opt.size, color: opt.color, opacity: opt.opacity };
+      d.preview = (o) => {
         o.save();
-        o.lineCap = o.lineJoin = "round";
-        o.lineWidth = Math.max(1, opt.size * view.z);
-        o.globalAlpha = drag.erase ? 0.5 : opt.opacity;
-        o.strokeStyle = drag.erase ? "#888" : opt.color;
+        o.lineCap = o.lineJoin = d.hard ? "miter" : "round";
+        if (d.hard) o.lineCap = "square";
+        o.lineWidth = Math.max(1, d.size * view.z);
+        o.globalAlpha = d.erase ? 0.5 : d.opacity;
+        o.strokeStyle = d.erase ? "#888" : d.color;
         o.beginPath();
-        drag.points.forEach(([x, y], i) => {
+        d.points.forEach(([x, y], i) => {
           const [a, b] = toScreen(x, y);
           i ? o.lineTo(a, b) : o.moveTo(a, b);
         });
-        if (drag.points.length === 1) o.lineTo(...toScreen(drag.points[0][0] + 0.01, drag.points[0][1]));
+        if (d.points.length === 1) o.lineTo(...toScreen(d.points[0][0] + 0.01, d.points[0][1]));
         o.stroke();
         o.restore();
       };
+      drag = d;
     } else if (SELECT_TOOLS[t] || t === "crop") {
       drag = { kind: t, x0: p.x, y0: p.y, x1: p.x, y1: p.y, mode: selMode(e), points: [[p.x, p.y]] };
       if (t === "crop") cropBox = null;
@@ -632,7 +808,7 @@
       };
     } else if (t === "move") {
       const layer = img.layers.find((l) => l.id === img.active);
-      if (!layer?.file) return A.toast("The active layer is empty.");
+      if (!layer?.file && !head?.cv.has(layer?.id)) return A.toast("The active layer is empty.");
       if (layer.locked) return A.toast(`Layer "${layer.name}" is locked.`);
       drag = { kind: "move", x0: p.x, y0: p.y };
       moveOffset = { id: layer.id, dx: 0, dy: 0 };
@@ -647,6 +823,8 @@
   });
   const rectOf = (d) => ({ x: Math.min(d.x0, d.x1), y: Math.min(d.y0, d.y1), w: Math.abs(d.x1 - d.x0), h: Math.abs(d.y1 - d.y0) });
 
+  let overlayRaf = 0;
+  const overlaySoon = () => overlayRaf || (overlayRaf = requestAnimationFrame(() => ((overlayRaf = 0), drawOverlay())));
   stage.addEventListener("pointermove", (e) => {
     const p = toImage(e);
     lastPos = p;
@@ -659,8 +837,13 @@
       return applyView();
     }
     if (drag.kind === "stroke") {
-      const last = drag.points[drag.points.length - 1];
-      if (Math.hypot(p.x - last[0], p.y - last[1]) * view.z >= 1.5) drag.points.push([Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10]);
+      // Every point the pen reported, not just one per frame.
+      for (const ev of e.getCoalescedEvents?.() || [e]) {
+        const q = toImage(ev);
+        const last = drag.points[drag.points.length - 1];
+        if (Math.hypot(q.x - last[0], q.y - last[1]) * view.z >= 1.5) drag.points.push([Math.round(q.x * 10) / 10, Math.round(q.y * 10) / 10]);
+      }
+      return overlaySoon();
     } else if (drag.kind === "move") {
       let dx = Math.round(p.x - drag.x0), dy = Math.round(p.y - drag.y0);
       if (e.shiftKey) Math.abs(dx) > Math.abs(dy) ? (dy = 0) : (dx = 0);
@@ -687,11 +870,15 @@
     drag = null;
     if (!d) return;
     if (d.kind === "stroke") {
-      drawOverlay();
-      const pts = simplify(d.points, 0.4 / Math.max(view.z, 0.25));
-      const blur = Math.round((1 - opt.hardness) * opt.size * 0.25 * 10) / 10;
-      const shapes = [{ kind: "brush", points: pts, stroke: opt.color, width: opt.size, opacity: opt.opacity, blur, erase: d.erase }];
-      return run("image_draw", { shapes });
+      ghost = d;
+      const pts = d.hard ? d.points.map(([x, y]) => [Math.round(x), Math.round(y)]) : simplify(d.points, 0.4 / Math.max(view.z, 0.25));
+      const blur = d.hard ? 0 : Math.round((1 - opt.hardness) * d.size * 0.25 * 10) / 10;
+      const shape = { kind: "brush", points: pts, stroke: d.color, width: d.size, opacity: d.opacity, blur, erase: d.erase };
+      if (d.hard) shape.hard = true;
+      const label = d.erase ? "Erase" : d.hard ? "Pencil stroke" : "Brush stroke";
+      await edit(label, "draw", { shapes: [shape] });
+      if (ghost === d) ghost = null;
+      return drawOverlay();
     }
     if (d.kind === "move") {
       const { dx, dy, id } = moveOffset;
@@ -780,12 +967,12 @@
     if (second) opt.color2 = hex;
     else opt.color = hex;
     saveOpt();
-    renderOptions();
+    paintSwatches();
     A.toast(`Picked ${hex}.`, true);
   }
 
   // ---------- keyboard ----------
-  const KEYS = { v: "move", b: "brush", e: "eraser", g: "fill", m: "rect_select", l: "lasso", w: "wand", c: "crop", t: "text", i: "eyedropper", h: "hand" };
+  const KEYS = { v: "move", b: "brush", n: "pencil", e: "eraser", g: "fill", m: "rect_select", l: "lasso", w: "wand", c: "crop", t: "text", i: "eyedropper", h: "hand" };
   document.addEventListener("keydown", (e) => {
     if (S?.mode !== "image" || pane.classList.contains("hidden")) return;
     if (e.target.closest?.("input, textarea, select, [contenteditable='true']")) return;
@@ -806,6 +993,7 @@
     if (e.key === "Escape") return (cropBox = null), renderOptions(), drawOverlay();
     if ((e.key === "Delete" || e.key === "Backspace") && img.selection) return e.preventDefault(), run("image_fill", { clear: true });
     if (k === "x") return swapColors();
+    if (k === "d") return resetColors();
     if (k === "[" || k === "]") {
       opt.size = clamp(Math.round(opt.size * (k === "]" ? 1.2 : 1 / 1.2)) + (k === "]" ? 1 : -1), 1, 400);
       saveOpt();
@@ -824,7 +1012,8 @@
       const dx = k === "arrowleft" ? -s : k === "arrowright" ? s : 0, dy = k === "arrowup" ? -s : k === "arrowdown" ? s : 0;
       return l && !l.locked && run("image_layer", { action: "update", x: l.x + dx, y: l.y + dy }, true);
     }
-    if (KEYS[k] && S.tools.includes(KEYS[k])) A.act("set_tool", { tool: KEYS[k] });
+    const want = k === "m" && e.shiftKey ? "ellipse_select" : KEYS[k];
+    if (want && S.tools.includes(want) && want !== S.tool) A.pickTool ? A.pickTool(want) : A.act("set_tool", { tool: want });
   });
   document.addEventListener("keyup", (e) => {
     if (e.key === " ") {
@@ -853,23 +1042,31 @@
   });
 
   // ---------- state updates ----------
-  A.onState((state) => {
-    S = state;
-    const next = state.image || null;
-    const key = next ? JSON.stringify(next) : "";
+  // Put a document on screen: the PC's copy, or your edits on top of it.
+  function show(next) {
+    next = next || null;
+    const key = next ? JSON.stringify(next) + (head ? `#${drawN}` : "") : "";
     const sizeChanged = !img || !next || img.width !== next.width || img.height !== next.height;
     const changed = key !== docKey;
     img = next;
     docKey = key;
     pane.classList.toggle("im-has", !!img);
-    renderOptions();
     if (changed) {
       renderLayers();
       renderEmpty();
       if (img && sizeChanged) requestAnimationFrame(fit);
-      redraw();
+      return redraw();
     }
     if (!img) renderEmpty();
+  }
+  A.onState((state) => {
+    S = state;
+    if (typeof state.rev !== "number" || state.rev >= confirmedRev) setConfirmed(state.image, state.rev);
+    // While your edits are on their way, keep showing them; the PC's copy
+    // (with any PM edits) shows once they're saved.
+    if (!head && !pumping) show(confirmed);
+    renderOptions();
+    renderRail();
     stage.dataset.tool = tool() || "";
   });
   // Shown after a mode switch: the stage had no size while hidden.

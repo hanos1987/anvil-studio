@@ -244,15 +244,18 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && p === "/api/image/commit") {
       const buf = await readBody(req, 400 * 1024 * 1024);
-      const { label, doc, files, mode } = JSON.parse(buf.toString("utf8") || "{}");
+      const { label, doc, files, mode, base } = JSON.parse(buf.toString("utf8") || "{}");
       try {
+        // The tab made this edit on its own copy. If the picture changed here
+        // since (the PM edited it), say so, and the tab redoes it on the new one.
+        if (base !== undefined && JSON.stringify(base) !== JSON.stringify(ws.state.image ?? null)) return send(res, 409, { ok: false, error: "The picture changed meanwhile.", image: ws.state.image ?? null, rev: ws.state.rev });
         const clean = imagedoc.resolveDoc(doc, files || {});
         ws.mutate(String(label || "Edit image").slice(0, 120), "you", (st) => {
           st.image = clean;
           return "ok";
         });
         if (mode && ws.state.mode !== "image") ws.setView((st) => (st.mode = "image"));
-        return send(res, 200, { ok: true });
+        return send(res, 200, { ok: true, image: ws.state.image, rev: ws.state.rev });
       } catch (err) {
         return send(res, 400, { ok: false, error: err.message });
       }
