@@ -430,7 +430,7 @@
     const l = leads.find((x) => x.id === agent);
     $("#pm-lead").classList.toggle("hidden", !l);
     if (l?.keeper) $("#pm-lead").innerHTML = `Git Keeper: commits projects whose tests pass. <span class="hint">Never pushes.</span>`;
-    else if (l) $("#pm-lead").innerHTML = `Project lead for <strong>${esc(l.name)}</strong>, locked to it. <span class="hint">${esc(l.root)}</span>`;
+    else if (l) $("#pm-lead").innerHTML = `Project lead for <strong>${esc(l.name)}</strong>, locked to it.${l.team?.length ? ` Team: ${l.team.map(esc).join(", ")}.` : ""} <span class="hint">${esc(l.root)}</span>`;
   }
   async function switchAgent(id) {
     agent = id || "pm";

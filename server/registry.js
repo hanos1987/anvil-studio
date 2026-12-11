@@ -12,6 +12,8 @@ import * as imagedoc from "./imagedoc.js";
 import * as airedraw from "./airedraw.js";
 import * as memory from "./memory.js";
 import * as keys from "./keys.js";
+import { ROLE_LIST } from "./team.js";
+import { shippingRules } from "./shipping.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -360,6 +362,13 @@ export const ACTIONS = [
     },
   },
   {
+    name: "shipping_rules",
+    group: "workspace",
+    description: "How this install publishes things: where web apps go live (this computer, another server, or not set yet), the nginx steps that keep the live server safe, and what's needed for app stores. Read it before any deploy or publish.",
+    input_schema: obj({}),
+    run: () => shippingRules(),
+  },
+  {
     name: "usage_stats",
     group: "workspace",
     description: "Token use for your recent turns: input, output, and how much came from the prompt cache (hit_rate, in percent). Use it when the person asks about usage or caching.",
@@ -466,6 +475,16 @@ export const ACTIONS = [
     run: (ctx, a) => leadHub(ctx).readChat(a.project, Math.max(500, Math.min(Number(a.max_chars) || 20000, 100000))),
   },
   {
+    name: "set_lead_team",
+    group: "leads",
+    description: `Give a project's lead an agent team of specialist roles (it becomes their Orchestrator), change the roles or their models, or turn it off. Only add roles the person asked for or the work clearly needs. Roles:\n${ROLE_LIST()}`,
+    input_schema: obj({ project: str("Project id or name"), on: { type: "boolean", description: "Team on or off" }, roles: str('Exact role list, comma separated, or "all"'), add: str("Roles to add, comma separated"), remove: str("Roles to remove, comma separated"), models: { type: "object", description: "Model per role id, e.g. {\"reviewer\": \"claude-opus-5-5\"}; empty string = the lead's own model", additionalProperties: { type: "string" } } }, ["project"]),
+    run: (ctx, a) => {
+      const { project, ...change } = a;
+      return leadHub(ctx).find(project).setTeam(change);
+    },
+  },
+  {
     name: "keeper_projects",
     group: "keeper",
     description: "Git Keeper: every project in Studio with its folder, whether its lead is working right now, and when its chat last changed.",
@@ -515,6 +534,16 @@ export const ACTIONS = [
       let task = "";
       if (a.initial_task && proj) task = "\n" + (await leadHub(ctx).ask(proj.id, a.initial_task, { wait: false, from: ctx.by === "you" ? null : "pm" }));
       return `Made ${root}${existed ? " (it was there, empty)" : ""}. ${imported.split("\n")[0]}${task}`;
+    },
+  },
+  {
+    name: "team_set",
+    group: "lead",
+    description: `Turn your agent team on or off, or change its roles and their models. With a team you're the Orchestrator: you hand roles work with the Agent tool. Changes apply from your next turn. Roles:\n${ROLE_LIST()}`,
+    input_schema: obj({ on: { type: "boolean", description: "Team on or off" }, roles: str('Exact role list, comma separated, or "all"'), add: str("Roles to add, comma separated"), remove: str("Roles to remove, comma separated"), models: { type: "object", description: "Model per role id, e.g. {\"reviewer\": \"claude-opus-5-5\"}; empty string = the lead's own model", additionalProperties: { type: "string" } } }),
+    run: (ctx, a) => {
+      if (!ctx.agent?.isLead) throw new Error("Only a project lead has a team.");
+      return ctx.agent.setTeam(a);
     },
   },
   {

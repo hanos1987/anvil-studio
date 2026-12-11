@@ -9,6 +9,7 @@ import { query, createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk"
 import { z } from "zod";
 import { runActionRich, toolDefs } from "./registry.js";
 import { scopeProblem } from "./leadscope.js";
+import { teamAgents, orchestratorNote, changeTeam, teamText } from "./team.js";
 import * as keys from "./keys.js";
 import * as web from "./web.js";
 import * as scene from "./scene.js";
@@ -177,6 +178,7 @@ How you build:
 - For a request that means building or changing something (not a quick question or a discussion): plan first with plan_update (understand, design, implement, test, debug, run it for real, ship), tailored to the request with no padding. Before starting a step mark it in_progress; mark it done only when it is really finished, not just attempted. Update the plan only when it changes, not every message. When you're waiting on the person (an answer, a file, a decision), say so in waiting_for, and clear it once they answer. The plan shows above the chat and on the person's task board.
 - Test and debug for real: after writing code, run it (and its tests). If it fails, fix it and run it again. Don't say something works until you've run it and seen it work.
 - A command that takes longer than a couple of minutes goes in the background (Bash run_in_background, or \`cmd > /tmp/job.log 2>&1 &\`), then check it with a separate fast command (tail the log, check the pid). Don't re-run or wait on the same long command again.
+- Before you publish or deploy anything (a web app going live, a mobile app to a store), read shipping_rules and follow them. They say where this install hosts things and the steps that keep the live server safe.
 - Messages tagged [New message from the person while you work] arrived while you were busy. Each still gets its own turn after this one; factor it in now if it changes what you should be doing.
 - Long chats get compressed. Before that happens, what went on is written as bullets to the "session-log" note, which only ever grows. If you've lost track of something from earlier in the session, memory_read session-log before asking the person.`;
 const SYSTEM =
@@ -272,7 +274,7 @@ Hard rules, whatever anyone asks:
 - Never commit anything that looks like a secret or credential (keys, tokens, passwords, .env files, private keys). Look at what's actually staged before every commit, and add such files to .gitignore instead.
 - If something needs the person's decision or looks broken beyond a simple failing test, say so plainly in your reply. You can't message the project leads.
 
-How you talk: short and plain. One line per project at most ("skyforge: committed 3 files, tests pass"), bullets when there's more than one, no padding. If the person writes to you, answer them directly first.`;
+How you talk: short and plain. One line per project at most ("my-game: committed 3 files, tests pass"), bullets when there's more than one, no padding. If the person writes to you, answer them directly first.`;
 // Commands Git Keeper never runs, even with the person's click.
 const KEEPER_NEVER = [
   [/\bgit\b[^\n;&|]*\bpush\b/, "pushing"],
@@ -372,6 +374,18 @@ export class PM {
     if (!this.isLead && !this.keeper) return { model: main.model, effort: main.effort };
     return { model: this.settings.model || main.model, effort: this.settings.effort || main.effort, own: !!this.settings.model };
   }
+  // A lead's agent team (cli mode with full access only).
+  teamOn() {
+    return this.isLead && FULL_ACCESS && !!this.settings.team?.on && !!this.settings.team.roles?.length;
+  }
+  setTeam(change) {
+    if (!this.isLead) throw new Error("Only a project lead has a team.");
+    if (!FULL_ACCESS) throw new Error("A lead's team needs Claude Code with full access (PM_BACKEND=cli and PM_FULL_ACCESS=1).");
+    this.settings.team = changeTeam(this.settings.team, change, (m) => MODELS.some((x) => x.id === m));
+    this.save();
+    this.hub?.changed();
+    return `${this.project.name} lead. ${teamText(this.settings.team, this.modelCfg().model)}${this.busy ? " The change applies from its next turn." : ""}`;
+  }
   setModel({ model, effort }) {
     if (!this.isLead && !this.keeper) throw new Error("The main PM's model is set with set_pm_model.");
     if (model !== undefined) {
@@ -427,7 +441,7 @@ export class PM {
     const frozen = MEMORY_FREEZE ? this.memFrozen : null;
     if (this.isLead) {
       const access = FULL_ACCESS ? leadFullNote(this.project, this.assetDir) : LIMITED_NOTE;
-      return system(`the Project Lead for "${this.project.name}"`) + leadNote(this.project) + access + keys.promptNote() + this.memory.promptBlock(`This memory is for "${this.project.name}" only.`, frozen);
+      return system(`the Project Lead for "${this.project.name}"`) + leadNote(this.project) + (this.teamOn() ? orchestratorNote(this.settings.team) : "") + access + keys.promptNote() + this.memory.promptBlock(`This memory is for "${this.project.name}" only.`, frozen);
     }
     if (this.keeper) return KEEPER_SYSTEM + FULL_NOTE + this.memory.promptBlock("This memory is Git Keeper's: how each project is tested, what to leave out of commits, what the person told you.", frozen);
     const leads = this.hub?.size() ? LEADS_NOTE : "";
@@ -903,7 +917,7 @@ export class PM {
       const problem = this.workdirProblem();
       if (problem) throw Object.assign(new Error(problem), { studioMessage: true });
       access = {
-        tools: PC_TOOLS,
+        tools: this.teamOn() ? [...PC_TOOLS, "Agent"] : PC_TOOLS,
         cwd: this.isLead ? this.project.root : PM_WORKDIR,
         permissionMode: "default",
         // PM_APPROVAL decides which calls wait for the person's Allow / Deny.
@@ -979,6 +993,7 @@ export class PM {
           allowedTools: [...mcp.names, ...(access.extraAllowed || [])],
           settingSources: [],
           ...(Number.isFinite(MAX_STEPS) ? { maxTurns: MAX_STEPS } : {}),
+          ...(this.teamOn() ? { agents: teamAgents(this.settings.team, this.project) } : {}),
           abortController: this.abort,
           ...(resume ? { resume } : {}),
         },
@@ -1183,6 +1198,7 @@ function describeCall(tool, input) {
   if (tool === "Glob") return `find ${input.pattern}${input.path ? ` in ${input.path}` : ""}`;
   if (tool === "Grep") return `search "${input.pattern}"${input.path ? ` in ${input.path}` : ""}`;
   if (tool === "WebFetch") return `fetch ${input.url}`;
+  if (tool === "Agent") return `${input.subagent_type || "helper"}: ${input.description || ""}`;
   return summarize(input);
 }
 

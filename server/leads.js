@@ -102,7 +102,7 @@ export class LeadHub {
     return this.all().map((l) => {
       const last = [...l.display].reverse().find((e) => e.role === "pm" && (e.text || e.error));
       const waiting = l.display.some((e) => (e.approvals || []).some((a) => a.state === "pending"));
-      return { id: l.id, name: l.project.name, root: l.project.root, busy: l.busy, busy_for_seconds: l.busySince ? Math.round((Date.now() - l.busySince) / 1000) : 0, waiting, queued: l.queue.length, ...l.modelCfg(), messages: l.display.length, last: last ? (last.text || last.error).slice(0, 200) : "", lastAt: last?.at || null };
+      return { id: l.id, name: l.project.name, root: l.project.root, busy: l.busy, busy_for_seconds: l.busySince ? Math.round((Date.now() - l.busySince) / 1000) : 0, waiting, queued: l.queue.length, team: l.teamOn() ? l.settings.team.roles : [], ...l.modelCfg(), messages: l.display.length, last: last ? (last.text || last.error).slice(0, 200) : "", lastAt: last?.at || null };
     });
   }
 
