@@ -180,6 +180,13 @@ export class LeadHub {
     return `${head}\n${out.trim() || "(empty chat)"}`;
   }
 
+  // The task board: every chat's plan and what waits on the person, the
+  // timers, and the pinned ideas from the main PM's memory.
+  board() {
+    const pins = this.pm.memory.sheet().lines.filter((l) => l.pinned && l.kind !== "rule").map((l) => ({ id: l.id, key: l.key, text: l.text }));
+    return { agents: [this.pm, ...this.all()].map((a) => a.boardRow()), timers: this.timers.view(), pins, at: new Date().toISOString() };
+  }
+
   // Did any lead do anything since t (a message in or out)?
   activeSince(t) {
     return this.all().some((l) => l.busy || l.display.some((e) => Date.parse(e.at) > t));

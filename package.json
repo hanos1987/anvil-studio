@@ -1,6 +1,6 @@
 {
   "name": "anvil-studio",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "An AI-driven multimedia workspace: you and a Claude-powered Project Manager build documents, web pages, images and 3D scenes side by side, with Blender on an optional backend agent.",
   "license": "MIT",
   "author": "Anvil Studio contributors",

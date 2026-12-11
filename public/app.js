@@ -128,6 +128,15 @@
       if ((d.agent || "pm") === "pm") mainMode = d;
       if ((d.agent || "pm") === agent) applyPmMode(d);
     });
+    // Anything that changes the board tells the board (plan.js) to look again.
+    const boardPing = () => window.dispatchEvent(new CustomEvent("anvil-board"));
+    for (const n of ["chat", "chat_update", "pm_status", "pm_queue", "leads", "timers", "plan"]) es.addEventListener(n, boardPing);
+    es.addEventListener("plan", (e) => {
+      const d = JSON.parse(e.data);
+      if ((d.agent || "pm") !== agent) return;
+      plan = d.plan;
+      renderPlan();
+    });
     es.addEventListener("timers", (e) => {
       timers = JSON.parse(e.data).timers || [];
       renderTimers();
@@ -317,6 +326,30 @@
   }
   // Timers the PM set: a strip above the input, soonest first, each with ✕.
   let timers = [];
+  // The open chat's plan, above the messages. Click a step's mark to tick it.
+  let plan = null;
+  const PLAN_KEY = "anvilStudio.planOpen";
+  const MARK = { pending: "○", in_progress: "◐", done: "✓", blocked: "⛔" };
+  function renderPlan() {
+    const box = $("#pm-plan");
+    box.classList.toggle("hidden", !plan);
+    if (!plan) return (box.innerHTML = "");
+    const open = localStorage.getItem(PLAN_KEY) !== "0";
+    const done = plan.steps.filter((s) => s.status === "done").length;
+    const now = plan.steps.find((s) => s.status === "in_progress");
+    box.innerHTML = `<button class="plan-head" data-plan-toggle>${open ? "▾" : "▸"} <strong>${esc(plan.title || "Plan")}</strong> <span class="hint">${done}/${plan.steps.length} done${!open && now ? ` · now: ${esc(now.text.slice(0, 50))}` : ""}</span></button>${plan.waiting_for ? `<div class="plan-wait">Waiting for you: ${esc(plan.waiting_for)}</div>` : ""}${open ? `<ol>${plan.steps.map((s, i) => `<li class="st-${s.status}"><button data-step="${i}" title="${s.status === "done" ? "Mark not done" : "Mark done"}">${MARK[s.status]}</button> ${esc(s.text)}</li>`).join("")}</ol>` : ""}`;
+  }
+  $("#pm-plan").addEventListener("click", (e) => {
+    if (e.target.closest("[data-plan-toggle]")) {
+      localStorage.setItem(PLAN_KEY, localStorage.getItem(PLAN_KEY) === "0" ? "1" : "0");
+      return renderPlan();
+    }
+    const b = e.target.closest("[data-step]");
+    if (b && plan) {
+      const s = plan.steps[+b.dataset.step];
+      fetch("api/plan", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent, step: +b.dataset.step, status: s.status === "done" ? "pending" : "done" }) });
+    }
+  });
   function renderTimers() {
     const box = $("#pm-timers");
     const mine = timers.filter((t) => (t.target || "pm") === agent);
@@ -414,6 +447,8 @@
       renderQueue();
       $("#pm-status").textContent = busy ? "Working…" : "";
       applyPmMode(j.mode);
+      plan = j.plan || null;
+      renderPlan();
       renderChat();
     } catch {}
     renderTimers();
@@ -963,7 +998,7 @@
     pointer = p;
     renderPointer();
   }
-  window.AnvilStudio = { agent: () => agent, agentName: () => (agent === "pm" ? "Main PM" : `${leads.find((x) => x.id === agent)?.name || agent} lead`), act, toast, setPointer, railButtons, pickTool, beforeUndo: (fn) => undoWaits.push(fn), getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
+  window.AnvilStudio = { switchAgent: (id) => switchAgent(id), agent: () => agent, agentName: () => (agent === "pm" ? "Main PM" : `${leads.find((x) => x.id === agent)?.name || agent} lead`), act, toast, setPointer, railButtons, pickTool, beforeUndo: (fn) => undoWaits.push(fn), getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
 
   // Backend on the backend machine: show whether it's reachable.
   fetch("api/info")

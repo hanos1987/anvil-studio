@@ -240,6 +240,19 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { ok: false, error: err.message });
       }
     }
+    if (req.method === "GET" && p === "/api/board") return send(res, 200, hub.board());
+    // The person can tick a step done, or clear a plan, from the board.
+    if (req.method === "POST" && p === "/api/plan") {
+      const { agent, step, status, clear } = await readJson(req);
+      const a = agentOf(agent);
+      a.planTouched = true; // it hears about this at its next turn
+      if (clear) a.setPlan(null);
+      else if (a.plan && Number.isInteger(step) && a.plan.steps[step]) {
+        const steps = a.plan.steps.map((s, i) => (i === step ? { ...s, status: ["pending", "in_progress", "done", "blocked"].includes(status) ? status : "done" } : s));
+        a.setPlan({ ...a.plan, steps });
+      } else return send(res, 400, { error: "No such step." });
+      return send(res, 200, { ok: true, plan: a.plan });
+    }
     if (req.method === "POST" && p === "/api/timers/cancel") {
       const { id } = await readJson(req);
       return send(res, hub.timers.remove(String(id || "")) ? 200 : 404, { ok: true, timers: hub.timers.view() });
@@ -247,7 +260,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && p === "/api/usage") return send(res, 200, agentOf(agentQ).usageStats(Number(url.searchParams.get("last")) || 50));
     if (req.method === "GET" && p === "/api/chat") {
       const a = agentOf(agentQ);
-      return send(res, 200, { agent: a.id, display: a.display, busy: a.busy, mode: a.modeInfo() });
+      return send(res, 200, { agent: a.id, display: a.display, busy: a.busy, mode: a.modeInfo(), plan: a.plan });
     }
     if (req.method === "GET" && p === "/api/source") return send(res, 200, web.stripIds(ws.state.web.html), "text/plain; charset=utf-8");
     if (req.method === "GET" && (p === "/api/doc/export.md" || p === "/api/doc/export.html")) {

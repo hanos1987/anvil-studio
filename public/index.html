@@ -151,6 +151,7 @@
         <option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option>
       </select>
       <div class="spacer"></div>
+      <button id="board-open" class="icon" title="Task board: every plan, and what's waiting on you">📋</button>
       <button id="pm-mem" class="icon" title="Memory: what the PM remembers">🧠</button>
       <button id="pm-clear" class="icon" title="Clear the chat (it stays in memory search)">⌫</button>
       <button id="pm-min" class="icon" title="Hide the PM panel">⇥</button>
@@ -160,6 +161,7 @@
       <span>⚠ Full access to this PC · <code id="pm-workdir"></code> · <span id="pm-approval"></span></span>
       <label title="Run even risky steps without asking until you clear the chat or Studio restarts"><input type="checkbox" id="allow-all"> Allow all this session</label>
     </div>
+    <div id="pm-plan" class="hidden"></div>
     <div id="chat"></div>
     <div id="pm-timers" class="hidden"></div>
     <div id="pm-status"></div>
@@ -183,6 +185,7 @@
   <script src="static/imageedit.js"></script>
   <script src="static/memory.js"></script>
   <script src="static/keys.js"></script>
+  <script src="static/plan.js"></script>
   <script type="module" src="static/scene3d.js"></script>
   <script type="module" src="static/modelpreview.js"></script>
 </body>

@@ -341,6 +341,25 @@ export const ACTIONS = [
 
   // ---- Private keys: names only; the values never come back ----
   {
+    name: "plan_update",
+    group: "plan",
+    description: "Publish or update your visible plan (shown above the chat and on the person's task board). Call it first for any build or change request, with the whole plan in concrete steps, each pending. Call it again when a step starts (in_progress) or finishes (done), or is stuck (blocked); normally one step is in_progress at a time. Always send the FULL list, not a diff. waiting_for says what you need from the person (empty when nothing). clear: true removes the plan when the work is over.",
+    input_schema: obj({
+      title: str("What the plan is for, a few words"),
+      steps: { type: "array", items: { type: "object", properties: { text: { type: "string" }, status: { type: "string", enum: ["pending", "in_progress", "done", "blocked"] } }, required: ["text", "status"] }, description: "Every step, in order" },
+      waiting_for: str("What you need from the person, or empty"),
+      clear: { type: "boolean", description: "Remove the plan" },
+    }),
+    run: (ctx, a) => {
+      if (!ctx.agent?.setPlan) throw new Error("No chat to put a plan on.");
+      if (a.clear) return ctx.agent.setPlan(null), "Plan cleared.";
+      const p = ctx.agent.setPlan({ title: a.title, steps: a.steps, waiting_for: a.waiting_for });
+      if (!p) return "Plan cleared (it had no steps).";
+      const done = p.steps.filter((s) => s.status === "done").length;
+      return `Plan "${p.title || "untitled"}": ${done}/${p.steps.length} done${p.waiting_for ? `, waiting for: ${p.waiting_for}` : ""}.`;
+    },
+  },
+  {
     name: "usage_stats",
     group: "workspace",
     description: "Token use for your recent turns: input, output, and how much came from the prompt cache (hit_rate, in percent). Use it when the person asks about usage or caching.",

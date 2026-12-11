@@ -56,6 +56,7 @@ export const PM_APPROVAL = approvalMode();
 // updates its memory itself with the memory tools.
 const MEMORY_UPKEEP = !/^(0|off|false|no)$/i.test(process.env.PM_MEMORY_UPKEEP || "on");
 const MEMORY_MODEL = process.env.PM_MEMORY_MODEL || "claude-haiku-5-5";
+const PLAN_STATUS = new Set(["pending", "in_progress", "done", "blocked"]);
 // Lead reports start a turn of the idle main PM (debounced).
 const WAKE_ON_REPORT = !/^(0|off|false|no)$/i.test(process.env.PM_WAKE_ON_REPORT || "on");
 const WAKE_DEBOUNCE_MS = Number(process.env.PM_WAKE_DEBOUNCE_MS) || 20000;
@@ -117,6 +118,7 @@ How you talk:
 - The current date and time are in [Workspace right now]. Use them for anything about dates, deadlines or "how long ago"; never guess the date.
 
 How you build:
+- For a request that means building or changing something (not a quick question or a discussion): plan first with plan_update (understand, design, implement, test, debug, run it for real, ship), tailored to the request with no padding. Before starting a step mark it in_progress; mark it done only when it is really finished, not just attempted. Update the plan only when it changes, not every message. When you're waiting on the person (an answer, a file, a decision), say so in waiting_for, and clear it once they answer. The plan shows above the chat and on the person's task board.
 - Test and debug for real: after writing code, run it (and its tests). If it fails, fix it and run it again. Don't say something works until you've run it and seen it work.
 - A command that takes longer than a couple of minutes goes in the background (Bash run_in_background, or \`cmd > /tmp/job.log 2>&1 &\`), then check it with a separate fast command (tail the log, check the pid). Don't re-run or wait on the same long command again.
 - Messages tagged [New message from the person while you work] arrived while you were busy. Each still gets its own turn after this one; factor it in now if it changes what you should be doing.`;
@@ -212,6 +214,7 @@ export class PM {
     this.inbox = []; // main PM: lead reports waiting for its next turn
     this.wakeTimer = null;
     this.file = path.join(dataDir, "chat.json");
+    this.plan = null; // { title, steps: [{ text, status }], waiting_for, at }: shown above the chat and on the board
     this.memFrozen = null; // the sheet text in the system prompt for this chat
     this.memSent = null; // the sheet text the model has been told about
     this.refreeze = false;
@@ -228,6 +231,7 @@ export class PM {
       this.cliSession = saved.cliSession || null;
       this.settings = saved.settings || {};
       this.memFrozen = saved.memFrozen ?? null;
+      this.plan = saved.plan || null;
       this.memSent = saved.memSent ?? null;
     } catch {
       this.settings = {};
@@ -338,6 +342,37 @@ export class PM {
     return note;
   }
 
+  // The visible plan. Always the full list; null clears it.
+  setPlan(plan) {
+    if (plan) {
+      const steps = (Array.isArray(plan.steps) ? plan.steps : []).slice(0, 40).map((s) => ({ text: String(s?.text || "").trim().slice(0, 200), status: PLAN_STATUS.has(s?.status) ? s.status : "pending" })).filter((s) => s.text);
+      const waiting = String(plan.waiting_for || "").trim().slice(0, 200);
+      this.plan = steps.length || waiting ? { title: String(plan.title || "").trim().slice(0, 100), steps, waiting_for: waiting, at: new Date().toISOString() } : null;
+    } else this.plan = null;
+    this.save();
+    this.broadcast("plan", { plan: this.plan });
+    this.hub?.changed();
+    return this.plan;
+  }
+
+  // What the board shows for this chat: its plan, and whether it's waiting
+  // on the person (an Allow click, a question it asked, or what the plan says).
+  boardRow() {
+    const approvals = this.display.flatMap((e) => (e.approvals || []).filter((a) => a.state === "pending"));
+    const lastPm = [...this.display].reverse().find((e) => e.role === "pm" || (e.role === "user" && !e.queued && !e.dropped && !["wake", "timer", "checkin"].includes(e.from)));
+    const asked = !this.busy && lastPm?.role === "pm" && !lastPm.error && /\?\s*$/.test(lastPm.text || "") ? lastPm.text.trim().split("\n").filter(Boolean).pop().slice(0, 240) : "";
+    return {
+      id: this.id,
+      name: this.isLead ? `${this.project.name} lead` : "Main PM",
+      busy: this.busy,
+      busy_for_seconds: this.busySince ? Math.round((Date.now() - this.busySince) / 1000) : 0,
+      approvals: approvals.map((a) => a.text.slice(0, 160)),
+      asked,
+      queued: this.queue.map((q) => q.entry.text.slice(0, 160)),
+      plan: this.plan,
+    };
+  }
+
   // Token use for one turn, with how much came from the prompt cache.
   recordUsage(pmEntry, u, extra = {}) {
     if (!u) return;
@@ -413,7 +448,7 @@ export class PM {
 
   save() {
     // Private key values never reach the disk here, only their names.
-    fs.writeFileSync(this.file, JSON.stringify(keys.redact({ display: this.display, api: this.api, cliSession: this.cliSession, settings: this.settings, memFrozen: this.memFrozen, memSent: this.memSent })));
+    fs.writeFileSync(this.file, JSON.stringify(keys.redact({ display: this.display, api: this.api, cliSession: this.cliSession, settings: this.settings, plan: this.plan, memFrozen: this.memFrozen, memSent: this.memSent })));
   }
   // Swap key values for their names in an entry, keeping the same object.
   clean(entry) {
@@ -452,6 +487,7 @@ export class PM {
     this.api = [];
     this.cliSession = null;
     this.memFrozen = this.memSent = null;
+    this.setPlan(null);
     this.save();
     this.broadcast("chat_reset", {});
     if (this.allowAll) this.setAllowAll(false);
@@ -550,7 +586,12 @@ export class PM {
     // A lead sees its own project, not the list of all of them.
     let st = this.ws.stateText();
     if (this.isLead) st = st.split("\n").map((l) => (l.startsWith("Projects (") ? `Your project: ${this.project.id} "${this.project.name}" at ${this.project.root}` : l)).join("\n");
-    const content = `${said}${inbox}${this.memoryNote()}\n\n[Workspace right now]\n${st}${fmtPointer(pointer, this.ws)}`;
+    let planNote = "";
+    if (this.planTouched) {
+      this.planTouched = false;
+      planNote = this.plan ? `\n\n[The person changed your plan on the board. It now reads:]\n${this.plan.steps.map((s) => `- [${s.status}] ${s.text}`).join("\n")}` : "\n\n[The person cleared your plan on the board.]";
+    }
+    const content = `${said}${inbox}${planNote}${this.memoryNote()}\n\n[Workspace right now]\n${st}${fmtPointer(pointer, this.ws)}`;
 
     try {
       if (PM_BACKEND === "cli") {
