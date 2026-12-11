@@ -650,7 +650,7 @@
 
   // ---------- import a project ----------
   $("#import-project").onclick = async () => {
-    const where = prompt("Folder on this computer (like ~/projects/my-game) or a git address (https://… or git@…)");
+    const where = prompt("Folder on this computer (like /home/me/my-game) or a git address (https://… or git@…)");
     if (!where?.trim()) return;
     const w = where.trim();
     const input = /^(https:\/\/|git@)/i.test(w) ? { git_url: w } : { path: w };
