@@ -91,7 +91,8 @@ How you talk:
 
 How you build:
 - Test and debug for real: after writing code, run it (and its tests). If it fails, fix it and run it again. Don't say something works until you've run it and seen it work.
-- A command that takes longer than a couple of minutes goes in the background (Bash run_in_background, or \`cmd > /tmp/job.log 2>&1 &\`), then check it with a separate fast command (tail the log, check the pid). Don't re-run or wait on the same long command again.`;
+- A command that takes longer than a couple of minutes goes in the background (Bash run_in_background, or \`cmd > /tmp/job.log 2>&1 &\`), then check it with a separate fast command (tail the log, check the pid). Don't re-run or wait on the same long command again.
+- Messages tagged [New message from the person while you work] arrived while you were busy. Each still gets its own turn after this one; factor it in now if it changes what you should be doing.`;
 const SYSTEM = system("the Project Manager (PM)");
 
 // The main PM, once projects have leads.
@@ -199,6 +200,11 @@ export class PM {
     this.logFile = path.join(dataDir, this.project ? "commands.log" : "pm-commands.log");
     // Approvals left waiting when Studio stopped can't be answered any more.
     for (const e of this.display) for (const a of e.approvals || []) if (a.state === "pending") a.state = "expired";
+    // Messages sent while it works wait here and each gets its own turn after.
+    this.queue = []; // { entry, pointer, from, resolve, seen }
+    this.busySince = null;
+    // A queue doesn't outlive a restart.
+    for (const e of this.display) if (e.queued) (e.queued = false), (e.dropped = "Not sent: Studio restarted before its turn.");
   }
 
   get isLead() {
@@ -377,13 +383,61 @@ export class PM {
     return e;
   }
 
-  // from: "pm" when the main PM is writing to a lead. Returns the reply entry.
-  async send(text, pointer, { from = null } = {}) {
-    if (this.busy) throw new Error(`The ${this.label} is still working on the last message.`);
+  // from: "pm" when the main PM is writing to a lead. Resolves with the reply
+  // entry. A message sent while it works is queued: it shows in the chat now,
+  // the running turn hears about it at its next step, and it gets its own turn
+  // after.
+  send(text, pointer, { from = null } = {}) {
+    const ptr = pointer?.id ? { id: pointer.id, label: pointer.label, kind: pointer.kind } : null;
+    if (this.busy) {
+      const entry = this.push({ role: "user", text, from, pointer: ptr, queued: true });
+      return new Promise((resolve) => {
+        this.queue.push({ entry, pointer, from, resolve, seen: false });
+        this.broadcastQueue();
+      });
+    }
+    return this.run(this.push({ role: "user", text, from, pointer: ptr }), pointer, from);
+  }
+
+  broadcastQueue() {
+    this.broadcast("pm_queue", { size: this.queue.length });
+    this.hub?.changed();
+  }
+
+  // Takes queued messages out (one by id, or all). They're never sent.
+  dropQueued(id = null) {
+    const out = this.queue.filter((q) => id == null || String(q.entry.id) === String(id));
+    if (!out.length) return 0;
+    this.queue = this.queue.filter((q) => !out.includes(q));
+    for (const q of out) {
+      q.entry.queued = false;
+      q.entry.dropped = "Removed from the queue, not sent.";
+      this.update(q.entry);
+      q.resolve({ role: "pm", text: "", actions: [], error: "Removed from the queue before it was sent." });
+    }
+    this.broadcastQueue();
+    return out.length;
+  }
+
+  // What reached it since the turn began: queued messages and lead reports.
+  // Rides on the next tool result so it can change course mid-turn.
+  pendingNotice() {
+    const fresh = this.queue.filter((q) => !q.seen);
+    fresh.forEach((q) => (q.seen = true));
+    const parts = [];
+    if (fresh.length) {
+      const who = (q) => (q.from === "pm" ? "From the main PM: " : "");
+      parts.push(`[New message from the person while you work. It will still get its own turn after this one; factor it in now if it changes what you should do:]\n${fresh.map((q) => `- ${who(q)}${keys.redact(q.entry.text)}`).join("\n")}`);
+    }
+    return parts.length ? `\n\n${parts.join("\n\n")}` : "";
+  }
+
+  async run(userEntry, pointer, from) {
+    let text = userEntry.text;
     this.busy = true;
+    this.busySince = Date.now();
     this.abort = new AbortController();
     this.broadcast("pm_status", { busy: true, text: "Working…" });
-    const userEntry = this.push({ role: "user", text, from, pointer: pointer?.id ? { id: pointer.id, label: pointer.label, kind: pointer.kind } : null });
     const pmEntry = this.push({ role: "pm", text: "", actions: [], model: this.modelCfg().model });
 
     const reports = this.inbox.splice(0);
@@ -413,9 +467,17 @@ export class PM {
       this.busy = false;
       this.abort = null;
       this.current = null;
+      this.busySince = null;
       this.status("");
-      void userEntry;
       this.hub?.changed();
+      // The next queued message gets its own turn.
+      const next = this.queue.shift();
+      if (next) {
+        next.entry.queued = false;
+        this.update(next.entry);
+        this.broadcastQueue();
+        this.run(next.entry, next.pointer, next.from).then(next.resolve, () => next.resolve({ error: "Failed." }));
+      }
     }
     return pmEntry;
   }
@@ -472,14 +534,14 @@ export class PM {
           if (media.length) chip.media = media;
           return {
             content: [
-              { type: "text", text: out.length > 20000 ? out.slice(0, 20000) + "\n… (truncated)" : out },
+              { type: "text", text: (out.length > 20000 ? out.slice(0, 20000) + "\n… (truncated)" : out) + this.pendingNotice() },
               ...images.flatMap((i) => [{ type: "text", text: i.label }, { type: "image", data: i.data, mimeType: i.mime }]),
             ],
           };
         } catch (err) {
           chip.ok = false;
           chip.error = err.message;
-          return { content: [{ type: "text", text: err.message }], isError: true };
+          return { content: [{ type: "text", text: err.message + this.pendingNotice() }], isError: true };
         } finally {
           if (pmEntry) {
             pmEntry.actions.push(chip);
@@ -555,6 +617,23 @@ export class PM {
         extraAllowed: SAFE_TOOLS,
       };
     }
+
+    // Claude Code's own tools (Bash, Edit…) carry the same mid-turn notice as
+    // Studio's commands, through a hook.
+    access.hooks = {
+      ...(access.hooks || {}),
+      PostToolUse: [
+        {
+          hooks: [
+            async (input) => {
+              if ((input.tool_name || "").startsWith("mcp__")) return {};
+              const note = this.pendingNotice();
+              return note ? { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: note.trim() } } : {};
+            },
+          ],
+        },
+      ],
+    };
 
     const run = (resume) =>
       query({
@@ -724,6 +803,8 @@ export class PM {
         pmEntry.actions.push(chip);
         this.update(pmEntry);
       }
+      const note = this.pendingNotice();
+      if (note) results.push({ type: "text", text: note.trim() });
       this.api.push({ role: "user", content: results });
       this.save();
       if (this.abort.signal.aborted) {

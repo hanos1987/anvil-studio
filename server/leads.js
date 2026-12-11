@@ -76,7 +76,7 @@ export class LeadHub {
     return this.all().map((l) => {
       const last = [...l.display].reverse().find((e) => e.role === "pm" && (e.text || e.error));
       const waiting = l.display.some((e) => (e.approvals || []).some((a) => a.state === "pending"));
-      return { id: l.id, name: l.project.name, root: l.project.root, busy: l.busy, waiting, ...l.modelCfg(), messages: l.display.length, last: last ? (last.text || last.error).slice(0, 200) : "", lastAt: last?.at || null };
+      return { id: l.id, name: l.project.name, root: l.project.root, busy: l.busy, waiting, queued: l.queue.length, ...l.modelCfg(), messages: l.display.length, last: last ? (last.text || last.error).slice(0, 200) : "", lastAt: last?.at || null };
     });
   }
 
@@ -103,12 +103,8 @@ export class LeadHub {
     const lead = this.find(key);
     const text = String(message || "").trim();
     if (!text) throw new Error("What should the lead do? Give it a message.");
-    // A lead in the middle of something finishes first.
-    const t0 = Date.now();
-    while (lead.busy) {
-      if (Date.now() - t0 > ASK_WAIT_MS) throw new Error(`The ${lead.project.name} lead has been busy for a while. Try again later, or check it with get_lead_status.`);
-      await new Promise((r) => setTimeout(r, 500));
-    }
+    // A lead in the middle of something queues it: it hears about it at its
+    // next step, and answers it in its own turn after.
     this.log(lead, from === "pm" ? "pm→lead" : "you→lead", text);
     const run = lead.send(text, null, { from }).then((entry) => {
       const reply = entry.error ? `(error) ${entry.error}` : entry.text || "(no reply)";

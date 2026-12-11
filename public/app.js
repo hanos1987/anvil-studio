@@ -170,8 +170,8 @@
       if (who !== agent) return;
       busy = st.busy;
       $("#pm-status").textContent = st.text || "";
-      $("#send").classList.toggle("hidden", busy);
       $("#stop").classList.toggle("hidden", !busy);
+      renderQueue();
       if (S) $("#doc-body").contentEditable = busy && S.mode === "doc" ? "false" : "true";
     });
   }
@@ -318,7 +318,10 @@
       chat
         .map((c) => {
           if (c.role === "lead") return `<div class="msg lead"><div class="from">📨 ${esc(c.from || "A lead")} to the PM</div>${fmt(c.text)}</div>`;
-          if (c.role === "user") return `<div class="msg user ${c.from === "pm" ? "from-pm" : ""}">${c.from === "pm" ? `<div class="ptr">From the main PM</div>` : ""}${c.pointer ? `<div class="ptr">📍 ${esc(c.pointer.label || c.pointer.id)}</div>\n` : ""}${fmt(c.text)}</div>`;
+          if (c.role === "user") {
+            const q = c.queued ? `<div class="queued-tag">Queued, runs after this turn <button class="unqueue" data-unqueue="${esc(String(c.id))}" title="Take it out of the queue">✕</button></div>` : c.dropped ? `<div class="queued-tag">${esc(c.dropped)}</div>` : "";
+            return `<div class="msg user ${c.from === "pm" ? "from-pm" : ""} ${c.queued ? "queued" : ""} ${c.dropped ? "dropped" : ""}">${c.from === "pm" ? `<div class="ptr">From the main PM</div>` : ""}${c.pointer ? `<div class="ptr">📍 ${esc(c.pointer.label || c.pointer.id)}</div>\n` : ""}${fmt(c.text)}${q}</div>`;
+          }
           const chips = (c.actions || []).map((a) => `<span class="chip ${a.ok ? "" : "bad"} ${a.pc ? "pc" : ""}" title="${esc(a.input)}${a.error ? "\n" + esc(a.error) : ""}">${esc(a.name)}</span>`).join("");
           const body = c.text ? fmt(c.text) : c.error || !busy ? "" : '<span class="hint">…</span>';
           const approvals = (c.approvals || []).map(renderApproval).join("");
@@ -330,7 +333,25 @@
         })
         .join("") || emptyHint();
     if (atBottom) box.scrollTop = box.scrollHeight;
+    renderQueue();
   }
+  // Send stays open while it works: a new message waits its turn.
+  function renderQueue() {
+    const n = chat.filter((c) => c.queued).length;
+    $("#send").textContent = busy ? "Queue" : "Send";
+    $("#send").title = busy ? "It's working: this waits its turn, and it hears about it at its next step" : "";
+    const b = $("#unqueue-all");
+    b.classList.toggle("hidden", n < 2);
+    b.textContent = `Clear queue (${n})`;
+  }
+  async function unqueue(id) {
+    const r = await fetch("api/chat/unqueue", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent, ...(id == null ? {} : { id }) }) });
+    if (!r.ok) toast((await r.json()).error || "Couldn't change the queue.");
+  }
+  $("#chat").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-unqueue]");
+    if (b) unqueue(b.dataset.unqueue);
+  });
 
   function emptyHint() {
     const l = leads.find((x) => x.id === agent);
@@ -363,8 +384,8 @@
       if (j.agent !== agent) return;
       chat = j.display;
       busy = j.busy;
-      $("#send").classList.toggle("hidden", busy);
       $("#stop").classList.toggle("hidden", !busy);
+      renderQueue();
       $("#pm-status").textContent = busy ? "Working…" : "";
       applyPmMode(j.mode);
       renderChat();
@@ -468,7 +489,7 @@
 
   async function sendMsg() {
     const text = $("#msg").value.trim();
-    if (!text || busy) return;
+    if (!text) return;
     await flushDoc(); // so the PM reads what the person just typed
     $("#msg").value = "";
     const r = await fetch("api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, pointer, agent }) });

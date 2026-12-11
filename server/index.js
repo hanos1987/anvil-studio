@@ -273,9 +273,9 @@ const server = http.createServer(async (req, res) => {
       const { text, pointer, agent } = await readJson(req);
       if (!text?.trim()) return send(res, 400, { error: "Empty message" });
       const a = agentOf(agent);
-      if (a.busy) return send(res, 409, { error: `The ${a.label} is still working on the last message.` });
+      const queued = a.busy;
       a.send(text.trim(), pointer).catch((err) => console.error(err));
-      return send(res, 202, { ok: true });
+      return send(res, 202, { ok: true, queued });
     }
     // The viewport's answer to a viewport_look request (a rendered picture).
     if (req.method === "POST" && p === "/api/capture") {
@@ -347,6 +347,11 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         return send(res, 400, { error: err.message });
       }
+    }
+    // Take queued messages back out: one by id, or all of them.
+    if (req.method === "POST" && p === "/api/chat/unqueue") {
+      const { agent, id } = await readJson(req);
+      return send(res, 200, { ok: true, removed: agentOf(agent).dropQueued(id ?? null) });
     }
     if (req.method === "POST" && p === "/api/chat/clear") {
       const a = agentOf((await readJson(req)).agent);
