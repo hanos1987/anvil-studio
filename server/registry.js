@@ -466,6 +466,29 @@ export const ACTIONS = [
     run: (ctx, a) => leadHub(ctx).readChat(a.project, Math.max(500, Math.min(Number(a.max_chars) || 20000, 100000))),
   },
   {
+    name: "keeper_projects",
+    group: "keeper",
+    description: "Git Keeper: every project in Studio with its folder, whether its lead is working right now, and when its chat last changed.",
+    input_schema: obj({}),
+    run: (ctx) => {
+      const list = leadHub(ctx).all();
+      if (!list.length) return "No projects in Studio yet.";
+      return list
+        .map((l) => {
+          const at = l.display.at(-1)?.at;
+          return `- ${l.project.id} "${l.project.name}": ${l.project.root || "(no folder known)"}${l.busy ? " (its lead is working right now: commit after it finishes)" : ""}${at ? `, last activity ${at.slice(0, 16).replace("T", " ")} UTC` : ""}`;
+        })
+        .join("\n");
+    },
+  },
+  {
+    name: "read_project_chat",
+    group: "keeper",
+    description: "Git Keeper: read a project lead's chat (what it was asked, what it said, the commands it ran), to write an honest commit message. Doesn't interrupt it.",
+    input_schema: obj({ project: str("Project id or name"), max_chars: num("Most characters to return, newest kept (default 8000)") }, ["project"]),
+    run: (ctx, a) => leadHub(ctx).readChat(a.project, Math.max(500, Math.min(Number(a.max_chars) || 8000, 50000))),
+  },
+  {
     name: "cancel_lead",
     group: "leads",
     description: "Stop a lead's current turn, for one that looks hung (busy_for_seconds far past what the job needs) or is going the wrong way. Its queued messages stay unless clear_queue. Tell the person you stopped it and why.",

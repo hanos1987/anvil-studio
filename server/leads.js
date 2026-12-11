@@ -7,7 +7,7 @@
 // (cheat sheet, notes, transcripts), its channel.jsonl and its command log.
 import fs from "node:fs";
 import path from "node:path";
-import { PM } from "./pm.js";
+import { PM, FULL_ACCESS } from "./pm.js";
 import { Memory } from "./memory.js";
 import { Timers } from "./timers.js";
 
@@ -23,6 +23,15 @@ export class LeadHub {
     this.leads = new Map(); // project id -> PM (lead)
     fs.mkdirSync(this.dir, { recursive: true });
     pm.hub = this;
+    // Git Keeper: needs full access (it runs git). STUDIO_KEEPER=off leaves it out.
+    this.keeper = null;
+    if (FULL_ACCESS && !/^(0|off|false|no)$/i.test(process.env.STUDIO_KEEPER || "")) {
+      const dir = path.join(dataDir, "keeper");
+      fs.mkdirSync(dir, { recursive: true });
+      let k;
+      const memory = new Memory({ dir: path.join(dir, "memory"), broadcast, current: () => k?.display || [], agent: "keeper", label: "Git Keeper" });
+      k = this.keeper = new PM(ws, dir, assetDir, broadcast, { id: "keeper", keeper: true, hub: this, memory });
+    }
     this.sync();
     // The main PM's timers: each fires as a turn of the PM (or a lead).
     this.timers = new Timers({
@@ -47,6 +56,7 @@ export class LeadHub {
   // "pm" is the main PM; anything else is a project id or name.
   agent(id) {
     if (!id || id === "pm") return this.pm;
+    if (id === "keeper") return this.keeper;
     return this.leads.get(id) || null;
   }
   find(key) {
@@ -81,7 +91,12 @@ export class LeadHub {
   // Tells open tabs the list changed (who's busy, models).
   changed() {
     clearTimeout(this.t);
-    this.t = setTimeout(() => this.broadcastRaw("leads", { leads: this.list() }), 20);
+    this.t = setTimeout(() => this.broadcastRaw("leads", { leads: this.tabs() }), 20);
+  }
+  // The chats a tab can switch to besides the main PM: the leads, then Git Keeper.
+  tabs() {
+    const k = this.keeper;
+    return k ? [...this.list(), { id: "keeper", name: "Git Keeper", keeper: true, root: "", busy: k.busy, busy_for_seconds: k.busySince ? Math.round((Date.now() - k.busySince) / 1000) : 0, waiting: k.display.some((e) => (e.approvals || []).some((a) => a.state === "pending")), queued: k.queue.length, ...k.modelCfg(), messages: k.display.length }] : this.list();
   }
   list() {
     return this.all().map((l) => {
@@ -184,7 +199,7 @@ export class LeadHub {
   // timers, and the pinned ideas from the main PM's memory.
   board() {
     const pins = this.pm.memory.sheet().lines.filter((l) => l.pinned && l.kind !== "rule").map((l) => ({ id: l.id, key: l.key, text: l.text }));
-    return { agents: [this.pm, ...this.all()].map((a) => a.boardRow()), timers: this.timers.view(), pins, at: new Date().toISOString() };
+    return { agents: [this.pm, ...this.all(), ...(this.keeper ? [this.keeper] : [])].map((a) => a.boardRow()), timers: this.timers.view(), pins, at: new Date().toISOString() };
   }
 
   // Did any lead do anything since t (a message in or out)?

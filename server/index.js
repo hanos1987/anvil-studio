@@ -66,6 +66,20 @@ if (CHECKIN_MIN > 0) {
     pm.send(CHECKIN_PROMPT, null, { from: "checkin" }).catch(() => {});
   }, CHECKIN_MIN * 60000).unref();
 }
+// Git Keeper's check-in: every KEEPER_CHECKIN_MIN minutes (0 = off), when
+// anything happened in Studio since its last check.
+const KEEPER_CHECKIN_MIN = Number(process.env.KEEPER_CHECKIN_MIN ?? 30);
+const KEEPER_PROMPT = "[Scheduled check-in, not a message from the person] Check every project's git status. Commit what has changed and passes its tests; report what fails. If nothing changed, say so in one short line.";
+let lastKeeper = 0;
+if (hub.keeper && KEEPER_CHECKIN_MIN > 0) {
+  setInterval(() => {
+    const k = hub.keeper;
+    if (k.busy || k.queue.length || !hub.size()) return;
+    if (lastKeeper && !hub.activeSince(lastKeeper)) return; // nothing new to commit
+    lastKeeper = Date.now();
+    k.send(KEEPER_PROMPT, null, { from: "checkin" }).catch(() => {});
+  }, KEEPER_CHECKIN_MIN * 60000).unref();
+}
 // Which chat a request is for: "pm" (the main PM) or a project id.
 function agentOf(id) {
   const a = hub.agent(id);
@@ -221,7 +235,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { ok: false, error: err.message });
       }
     }
-    if (req.method === "GET" && p === "/api/leads") return send(res, 200, { leads: hub.list() });
+    if (req.method === "GET" && p === "/api/leads") return send(res, 200, { leads: hub.tabs() });
     // The Memory panel reads here (the main PM's, or ?agent=<project id> for a
     // lead's); its edits go through the memory_* commands.
     const agentQ = url.searchParams.get("agent") || "pm";
@@ -279,7 +293,7 @@ const server = http.createServer(async (req, res) => {
       res.write(`event: state\ndata: ${JSON.stringify(ws.publicState())}\n\n`);
       res.write(`event: pm_status\ndata: ${JSON.stringify({ busy: pm.busy, text: pm.busy ? "Working…" : "", agent: "pm" })}\n\n`);
       res.write(`event: pm_mode\ndata: ${JSON.stringify({ ...pm.modeInfo(), agent: "pm" })}\n\n`);
-      res.write(`event: leads\ndata: ${JSON.stringify({ leads: hub.list() })}\n\n`);
+      res.write(`event: leads\ndata: ${JSON.stringify({ leads: hub.tabs() })}\n\n`);
       res.write(`event: timers\ndata: ${JSON.stringify({ timers: hub.timers.view() })}\n\n`);
       clients.add(res);
       const ping = setInterval(() => res.write(": ping\n\n"), 25000);
@@ -372,7 +386,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && p === "/api/lead/model") {
       const { agent, model, effort } = await readJson(req);
       const a = agentOf(agent);
-      if (!a.isLead) return send(res, 400, { error: "The main PM's model is set in the workspace." });
+      if (!a.isLead && !a.keeper) return send(res, 400, { error: "The main PM's model is set in the workspace." });
       try {
         a.setModel({ model, effort });
         hub.changed();

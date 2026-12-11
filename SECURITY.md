@@ -59,6 +59,10 @@ Off by default. When it's on, the PM also gets Claude Code's own tools (shell, r
 - The service runs as an unprivileged `anvil` user by default, so the PM can only reach what that user can. Running Studio as root (the `full-access.conf` drop-in in the README) gives it the whole machine. Only do that on a machine you're happy to lose, and never on an instance other people can reach.
 - "Allow all this session" skips the asking until the chat is cleared or Studio restarts. Use it sparingly.
 
+## Git Keeper
+
+- With full access, Git Keeper runs each project's own tests on a schedule and commits what passes. Running a project's tests runs that project's code, so only import projects you trust. It never pushes; Studio blocks push, rebase, amend, reset and discard commands for it. `STUDIO_KEEPER=off` turns it off.
+
 ## Deployment checklist
 
 - [ ] Long, unique `STUDIO_PASSWORD`; HTTPS in front.

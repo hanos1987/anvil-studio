@@ -56,6 +56,62 @@ export const PM_APPROVAL = approvalMode();
 // updates its memory itself with the memory tools.
 const MEMORY_UPKEEP = !/^(0|off|false|no)$/i.test(process.env.PM_MEMORY_UPKEEP || "on");
 const MEMORY_MODEL = process.env.PM_MEMORY_MODEL || "claude-haiku-5-5";
+// Compaction. cli mode: Claude Code compacts the conversation itself; before
+// it does, the stretch since the last one is summarized into bullets and
+// appended to the "session-log" note (never rewritten), so nothing is lost
+// for good. api mode: Studio compacts. Past PM_COMPACT_CHARS of history, all
+// but the newest PM_COMPACT_KEEP_CHARS (whole turns) become bullets appended
+// to a running summary; past PM_SUMMARY_ARCHIVE_CHARS the summary moves into
+// the session-log note and a short recap stays.
+const COMPACT_CHARS = Number(process.env.PM_COMPACT_CHARS) || 120000;
+const COMPACT_KEEP_CHARS = Number(process.env.PM_COMPACT_KEEP_CHARS) || 40000;
+const SUMMARY_ARCHIVE_CHARS = Number(process.env.PM_SUMMARY_ARCHIVE_CHARS) || 12000;
+const SUMMARY_SYSTEM = "You produce extremely concise session summaries.";
+const stretchPrompt = (transcript) =>
+  `Summarize this stretch of a work session so it stays extremely concise: shorthand bullet points an agent can use to know exactly what happened, not prose. Cover: what was built or fixed, key decisions made, file, feature and object names, and anything still pending. Compress, don't transcribe.\n\nCONVERSATION:\n${transcript}\n\nReturn ONLY the bullet-point summary of THIS conversation, nothing else: no preamble, no "Here is the summary".`;
+const recapPrompt = (summary) =>
+  `This running session summary has grown large and is being archived. Write a fresh, SHORT recap of it: a handful of bullets, just enough for a fresh set of eyes to know the current state and what is still pending. This is a recap, not a tightened rewrite; it's fine to drop detail, the full text is being kept elsewhere.\n\nCURRENT SUMMARY:\n${summary}\n\nReturn ONLY the short recap, nothing else.`;
+const cut = (t, n) => (t.length > n ? `${t.slice(0, n)}…` : t);
+// Rough size of an api-mode message list, in characters.
+export function apiChars(msgs) {
+  let n = 0;
+  for (const m of msgs) {
+    if (typeof m.content === "string") n += m.content.length;
+    else
+      for (const b of m.content || []) {
+        if (b.type === "text") n += b.text.length;
+        else if (b.type === "thinking") n += (b.thinking || "").length;
+        else if (b.type === "tool_use") n += JSON.stringify(b.input || {}).length + 40;
+        else if (b.type === "tool_result") n += typeof b.content === "string" ? b.content.length : (b.content || []).reduce((k, c) => k + (c.type === "text" ? c.text.length : 1500), 0);
+        else if (b.type === "image") n += 1500;
+        else n += 100;
+      }
+  }
+  return n;
+}
+// An api-mode stretch as plain text for the summary pass: tool results cut short.
+function apiTranscript(msgs) {
+  const out = [];
+  for (const m of msgs) {
+    if (typeof m.content === "string") out.push(`${m.role === "user" ? "PERSON" : "PM"}: ${cut(m.content.split("\n\n[Workspace right now]")[0], 4000)}`);
+    else
+      for (const b of m.content || []) {
+        if (b.type === "text") out.push(`${m.role === "user" ? "NOTE" : "PM"}: ${cut(b.text, 4000)}`);
+        else if (b.type === "tool_use") out.push(`PM ran ${b.name} ${cut(JSON.stringify(b.input || {}), 300)}`);
+        else if (b.type === "tool_result") out.push(`[tool result: ${cut(typeof b.content === "string" ? b.content : (b.content || []).filter((c) => c.type === "text").map((c) => c.text).join(" "), 300)}]`);
+      }
+  }
+  return out.join("\n");
+}
+// Old tool results shrink to 300 characters and lose their pictures.
+function trimOld(msgs) {
+  return msgs.map((m) =>
+    Array.isArray(m.content) && m.content.some((b) => b.type === "tool_result")
+      ? { ...m, content: m.content.map((b) => (b.type !== "tool_result" ? b : { ...b, content: `[tool result: ${cut(typeof b.content === "string" ? b.content : (b.content || []).filter((c) => c.type === "text").map((c) => c.text).join(" "), 300)}]` })) }
+      : m,
+  );
+}
+
 const PLAN_STATUS = new Set(["pending", "in_progress", "done", "blocked"]);
 // Lead reports start a turn of the idle main PM (debounced).
 const WAKE_ON_REPORT = !/^(0|off|false|no)$/i.test(process.env.PM_WAKE_ON_REPORT || "on");
@@ -121,7 +177,8 @@ How you build:
 - For a request that means building or changing something (not a quick question or a discussion): plan first with plan_update (understand, design, implement, test, debug, run it for real, ship), tailored to the request with no padding. Before starting a step mark it in_progress; mark it done only when it is really finished, not just attempted. Update the plan only when it changes, not every message. When you're waiting on the person (an answer, a file, a decision), say so in waiting_for, and clear it once they answer. The plan shows above the chat and on the person's task board.
 - Test and debug for real: after writing code, run it (and its tests). If it fails, fix it and run it again. Don't say something works until you've run it and seen it work.
 - A command that takes longer than a couple of minutes goes in the background (Bash run_in_background, or \`cmd > /tmp/job.log 2>&1 &\`), then check it with a separate fast command (tail the log, check the pid). Don't re-run or wait on the same long command again.
-- Messages tagged [New message from the person while you work] arrived while you were busy. Each still gets its own turn after this one; factor it in now if it changes what you should be doing.`;
+- Messages tagged [New message from the person while you work] arrived while you were busy. Each still gets its own turn after this one; factor it in now if it changes what you should be doing.
+- Long chats get compressed. Before that happens, what went on is written as bullets to the "session-log" note, which only ever grows. If you've lost track of something from earlier in the session, memory_read session-log before asking the person.`;
 const SYSTEM =
   system("the Project Manager (PM)") +
   `
@@ -198,6 +255,46 @@ function fmtPointer(p, ws) {
 
 // Tools a lead doesn't get: managing leads, finding or importing other
 // projects, and the main PM's model setting.
+// Git Keeper: a fixed agent (full access only) that keeps every project's
+// git history tidy. It commits what passes its tests and never pushes.
+const KEEPER_SYSTEM = `You are Git Keeper inside Anvil Studio, a workspace where a person and AI agents build projects together. Your one job is to keep every project's git repository in good order, so no working change is ever lost. You don't build features and you don't talk to the other agents.
+
+On each check:
+- Use keeper_projects to list the projects and their folders. If a project has no known folder, say so plainly rather than guessing where its files are.
+- For each one, run git status in its folder. If it isn't a git repository yet, initialize one and make a first commit (with a sensible .gitignore for its stack) rather than leaving it untracked.
+- If there are changes, find that project's own test command (npm test, pytest, a Makefile target, a script in its README, and so on) and run it. If you genuinely can't find one, say so rather than guessing or skipping silently, and don't commit that project until the person tells you how it's tested or says to commit without tests.
+- Tests pass: stage and commit with a specific, honest message that says what changed and why. read_project_chat on that project shows what its lead and the person were doing, so the message can be real. Never write a generic "auto-commit".
+- Tests fail: do NOT commit. Report what failed, in a line or two.
+- Nothing changed anywhere: say so in one short line.
+
+Hard rules, whatever anyone asks:
+- Never push or force-push, never rewrite existing history (no rebase, no amend of an existing commit, no reset --hard, no filter-branch), and never throw changes away (no checkout -- or clean). Studio blocks these commands for you.
+- Never commit anything that looks like a secret or credential (keys, tokens, passwords, .env files, private keys). Look at what's actually staged before every commit, and add such files to .gitignore instead.
+- If something needs the person's decision or looks broken beyond a simple failing test, say so plainly in your reply. You can't message the project leads.
+
+How you talk: short and plain. One line per project at most ("skyforge: committed 3 files, tests pass"), bullets when there's more than one, no padding. If the person writes to you, answer them directly first.`;
+// Commands Git Keeper never runs, even with the person's click.
+const KEEPER_NEVER = [
+  [/\bgit\b[^\n;&|]*\bpush\b/, "pushing"],
+  [/\bgit\b[^\n;&|]*\brebase\b/, "rewriting history (rebase)"],
+  [/\bgit\b[^\n;&|]*\bcommit\b[^\n;&|]*--amend\b/, "amending a commit"],
+  [/\bgit\b[^\n;&|]*\breset\b[^\n;&|]*--hard\b/, "reset --hard"],
+  [/\bgit\b[^\n;&|]*\b(filter-branch|filter-repo)\b/, "rewriting history"],
+  [/\bgit\b[^\n;&|]*\bclean\b[^\n;&|]*-[a-z]*f/, "deleting untracked files"],
+  [/\bgit\b[^\n;&|]*\bcheckout\b[^\n;&|]*\s--\s/, "throwing away changes"],
+  [/\bgit\b[^\n;&|]*\brestore\b/, "throwing away changes"],
+  [/\bgit\b[^\n;&|]*\bbranch\b[^\n;&|]*\s-D\b/, "deleting a branch"],
+  [/\bgit\b[^\n;&|]*\bstash\b[^\n;&|]*\b(drop|clear)\b/, "dropping stashed work"],
+];
+export function keeperRefusal(name, args) {
+  if (name !== "Bash") return null;
+  // Quoted text (a commit message that mentions "push") isn't a command.
+  const cmd = String(args?.command || "").replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
+  for (const [re, what] of KEEPER_NEVER) if (re.test(cmd)) return `Git Keeper never does ${what}. Leave it to the person and say so in your reply.`;
+  return null;
+}
+const KEEPER_GROUPS = new Set(["keeper", "memory", "plan"]);
+
 const NOT_FOR_LEADS = new Set(["project_find", "project_import", "project_list", "set_pm_model"]);
 
 // The main PM, or (with opts.project) one project's lead. Both are the same
@@ -209,11 +306,14 @@ export class PM {
     this.dataDir = dataDir;
     this.id = opts.id || "pm";
     this.project = opts.project || null; // set for a lead: { id, name, root }
+    this.keeper = !!opts.keeper; // Git Keeper
     this.hub = opts.hub || null;
     this.memory = opts.memory || memory.main();
     this.inbox = []; // main PM: lead reports waiting for its next turn
     this.wakeTimer = null;
     this.file = path.join(dataDir, "chat.json");
+    this.summary = ""; // api mode: bullets for the compacted part of the chat
+    this.logMark = 0; // cli mode: display index the session log has reached
     this.plan = null; // { title, steps: [{ text, status }], waiting_for, at }: shown above the chat and on the board
     this.memFrozen = null; // the sheet text in the system prompt for this chat
     this.memSent = null; // the sheet text the model has been told about
@@ -232,6 +332,8 @@ export class PM {
       this.settings = saved.settings || {};
       this.memFrozen = saved.memFrozen ?? null;
       this.plan = saved.plan || null;
+      this.summary = saved.summary || "";
+      this.logMark = saved.logMark || 0;
       this.memSent = saved.memSent ?? null;
     } catch {
       this.settings = {};
@@ -260,18 +362,18 @@ export class PM {
     return !!this.project;
   }
   get label() {
-    return this.isLead ? `${this.project.name} lead` : "PM";
+    return this.isLead ? `${this.project.name} lead` : this.keeper ? "Git Keeper" : "PM";
   }
 
   // Model and effort: the main PM's live in the workspace (set_pm_model); a
   // lead's in its own chat file, falling back to the main PM's until set.
   modelCfg() {
     const main = this.ws.state.pm;
-    if (!this.isLead) return { model: main.model, effort: main.effort };
+    if (!this.isLead && !this.keeper) return { model: main.model, effort: main.effort };
     return { model: this.settings.model || main.model, effort: this.settings.effort || main.effort, own: !!this.settings.model };
   }
   setModel({ model, effort }) {
-    if (!this.isLead) throw new Error("The main PM's model is set with set_pm_model.");
+    if (!this.isLead && !this.keeper) throw new Error("The main PM's model is set with set_pm_model.");
     if (model !== undefined) {
       if (model && !MODELS.some((m) => m.id === model)) throw new Error(`Model is one of ${MODELS.map((m) => m.id).join(", ")}.`);
       this.settings.model = model || null;
@@ -304,7 +406,11 @@ export class PM {
   // argument: they always work on its own project.
   toolList() {
     return toolDefs({ withGroup: true })
-      .filter((t) => (this.isLead ? t.group !== "leads" && t.group !== "timers" && !NOT_FOR_LEADS.has(t.name) : t.group !== "lead" && (this.hub || (t.group !== "leads" && t.group !== "timers"))))
+      .filter((t) =>
+        this.keeper
+          ? KEEPER_GROUPS.has(t.group) || t.name === "usage_stats"
+          : t.group !== "keeper" && (this.isLead ? t.group !== "leads" && t.group !== "timers" && !NOT_FOR_LEADS.has(t.name) : t.group !== "lead" && (this.hub || (t.group !== "leads" && t.group !== "timers"))),
+      )
       .map((t) => {
         if (!this.isLead || !t.input_schema?.properties?.project) return t;
         const props = { ...t.input_schema.properties };
@@ -323,6 +429,7 @@ export class PM {
       const access = FULL_ACCESS ? leadFullNote(this.project, this.assetDir) : LIMITED_NOTE;
       return system(`the Project Lead for "${this.project.name}"`) + leadNote(this.project) + access + keys.promptNote() + this.memory.promptBlock(`This memory is for "${this.project.name}" only.`, frozen);
     }
+    if (this.keeper) return KEEPER_SYSTEM + FULL_NOTE + this.memory.promptBlock("This memory is Git Keeper's: how each project is tested, what to leave out of commits, what the person told you.", frozen);
     const leads = this.hub?.size() ? LEADS_NOTE : "";
     return SYSTEM + leads + (FULL_ACCESS ? FULL_NOTE : LIMITED_NOTE) + keys.promptNote() + this.memory.promptBlock(leads ? "Keep project details out: one line per project at most (its lead keeps the rest)." : "", frozen);
   }
@@ -363,7 +470,7 @@ export class PM {
     const asked = !this.busy && lastPm?.role === "pm" && !lastPm.error && /\?\s*$/.test(lastPm.text || "") ? lastPm.text.trim().split("\n").filter(Boolean).pop().slice(0, 240) : "";
     return {
       id: this.id,
-      name: this.isLead ? `${this.project.name} lead` : "Main PM",
+      name: this.isLead ? `${this.project.name} lead` : this.keeper ? "Git Keeper" : "Main PM",
       busy: this.busy,
       busy_for_seconds: this.busySince ? Math.round((Date.now() - this.busySince) / 1000) : 0,
       approvals: approvals.map((a) => a.text.slice(0, 160)),
@@ -448,7 +555,7 @@ export class PM {
 
   save() {
     // Private key values never reach the disk here, only their names.
-    fs.writeFileSync(this.file, JSON.stringify(keys.redact({ display: this.display, api: this.api, cliSession: this.cliSession, settings: this.settings, plan: this.plan, memFrozen: this.memFrozen, memSent: this.memSent })));
+    fs.writeFileSync(this.file, JSON.stringify(keys.redact({ display: this.display, api: this.api, cliSession: this.cliSession, settings: this.settings, plan: this.plan, summary: this.summary, logMark: this.logMark, memFrozen: this.memFrozen, memSent: this.memSent })));
   }
   // Swap key values for their names in an entry, keeping the same object.
   clean(entry) {
@@ -487,6 +594,8 @@ export class PM {
     this.api = [];
     this.cliSession = null;
     this.memFrozen = this.memSent = null;
+    this.summary = "";
+    this.logMark = 0;
     this.setPlan(null);
     this.save();
     this.broadcast("chat_reset", {});
@@ -597,6 +706,11 @@ export class PM {
       if (PM_BACKEND === "cli") {
         await this.loopCli(pmEntry, content);
       } else {
+        try {
+          await this.maybeCompact();
+        } catch (err) {
+          this.log(`compaction failed: ${err?.message || err}`); // the turn still runs on the full history
+        }
         this.api.push({ role: "user", content });
         this.save();
         await this.loop(pmEntry);
@@ -637,11 +751,8 @@ export class PM {
       .then(() => this.upkeep(ex))
       .catch((err) => this.log(`memory upkeep failed: ${err?.message || err}`));
   }
-  async upkeep(ex) {
-    const prompt = this.isLead
-      ? this.memory.upkeepPrompt({ ...ex, who: "lead", summary: `"${this.project.name}"`, scope: `Everything here is about "${this.project.name}".` })
-      : this.memory.upkeepPrompt({ ...ex, scope: this.hub?.size() ? "Keep this memory global: the person's rules and preferences, how they work, and decisions that span projects. For one project, keep at most a single line keyed \"project <name>\" saying where it stands; that project's lead keeps the details, so don't write notes about them." : "" });
-    const system = "You update a project manager's memory file. Reply with one JSON object and nothing else.";
+  // One call to the small model (memory upkeep, summaries), no tools.
+  async small(system, prompt, maxTokens = 1500) {
     let out = "";
     if (PM_BACKEND === "cli") {
       const env = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: "anvil-studio" };
@@ -651,9 +762,79 @@ export class PM {
         else if (m.type === "assistant") out = (m.message?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("") || out;
       }
     } else {
-      const r = await this.getClient().messages.create({ model: MEMORY_MODEL, max_tokens: 1500, system, messages: [{ role: "user", content: prompt }] });
+      const r = await this.getClient().messages.create({ model: MEMORY_MODEL, max_tokens: maxTokens, system, messages: [{ role: "user", content: prompt }] });
       out = r.content.filter((b) => b.type === "text").map((b) => b.text).join("");
     }
+    return out.trim();
+  }
+
+  // Appends bullets to the session-log note. Append-only, so old facts never wear away.
+  appendSessionLog(why, bullets) {
+    if (!bullets) return;
+    const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+    try {
+      this.memory.writeNote({ note: "session-log", title: `Session log (${this.label})`, content: `## ${stamp} UTC, ${why}\n${bullets}`, append: true });
+    } catch (err) {
+      this.log(`session log failed: ${err.message}`);
+    }
+  }
+
+  // cli mode, just before Claude Code compacts: bullets for the chat since the
+  // last time, from what the chat shows (messages and the commands run).
+  logStretch(why) {
+    const part = this.display.slice(this.logMark);
+    this.logMark = this.display.length;
+    this.save();
+    const transcript = part
+      .map((e) => (e.role === "user" ? `${e.from === "pm" ? "MAIN PM" : e.from ? e.from.toUpperCase() : "PERSON"}: ${cut(e.text || "", 3000)}` : e.role === "lead" ? `REPORT from ${e.from}: ${cut(e.text || "", 1500)}` : `PM: ${cut(e.text || "", 3000)}${(e.actions || []).length ? `\n  ran: ${e.actions.map((a) => a.name).join(", ")}` : ""}`))
+      .join("\n");
+    if (transcript.length < 200) return Promise.resolve();
+    return this.small(SUMMARY_SYSTEM, stretchPrompt(cut(transcript, 150000)), 2000)
+      .then((b) => this.appendSessionLog(why, b))
+      .catch((err) => this.log(`session log failed: ${err?.message || err}`));
+  }
+
+  // api mode, before a turn: fold the old part of a long chat into bullets.
+  async maybeCompact() {
+    if (apiChars(this.api) < COMPACT_CHARS) return;
+    // Turns start at the person's (string) messages; keep the newest whole turns.
+    let b = -1;
+    for (let i = this.api.length - 1; i > 0; i--) {
+      if (this.api[i].role === "user" && typeof this.api[i].content === "string" && apiChars(this.api.slice(i)) >= COMPACT_KEEP_CHARS) {
+        b = i;
+        break;
+      }
+    }
+    this.status("Compacting the chat…");
+    if (b > 0) {
+      const bullets = await this.small(SUMMARY_SYSTEM, stretchPrompt(cut(apiTranscript(this.api.slice(0, b)), 150000)), 2000);
+      if (!bullets) return;
+      this.summary = this.summary ? `${this.summary}\n${bullets}` : bullets;
+      this.api = this.api.slice(b);
+      this.log(`compacted ${b} messages into ${bullets.length} characters of summary`);
+    }
+    this.api = trimOld(this.api);
+    if (this.summary.length > SUMMARY_ARCHIVE_CHARS) {
+      this.appendSessionLog("archived running summary", this.summary);
+      const recap = await this.small(SUMMARY_SYSTEM, recapPrompt(this.summary), 1200);
+      this.summary = `${recap || cut(this.summary, 2000)}\n(Earlier history is archived in the session-log note: memory_read session-log if this recap isn't enough.)`;
+    }
+    this.refreeze = true; // a new start: the memory block catches up too
+    this.save();
+  }
+
+  // The api-mode messages as sent: the summary rides at the start of the
+  // first kept message, so the cached part stays the same between compactions.
+  apiMessages() {
+    if (!this.summary || !this.api.length || typeof this.api[0].content !== "string") return this.api;
+    return [{ ...this.api[0], content: `Earlier in this session (compressed to save tokens, not verbatim):\n${this.summary}\n\n---\n\n${this.api[0].content}` }, ...this.api.slice(1)];
+  }
+
+  async upkeep(ex) {
+    const prompt = this.isLead
+      ? this.memory.upkeepPrompt({ ...ex, who: "lead", summary: `"${this.project.name}"`, scope: `Everything here is about "${this.project.name}".` })
+      : this.memory.upkeepPrompt({ ...ex, scope: this.hub?.size() ? "Keep this memory global: the person's rules and preferences, how they work, and decisions that span projects. For one project, keep at most a single line keyed \"project <name>\" saying where it stands; that project's lead keeps the details, so don't write notes about them." : "" });
+    const out = await this.small("You update a project manager's memory file. Reply with one JSON object and nothing else.", prompt, 1500);
     const { log, summary } = this.memory.applyUpkeep(out);
     this.log(log);
     // A lead's one-line status goes on the main PM's cheat sheet.
@@ -734,7 +915,7 @@ export class PM {
                   const name = input.tool_name || "";
                   if (name.startsWith("mcp__")) return {};
                   const args = input.tool_input || {};
-                  const out = outside(name, args);
+                  const out = outside(name, args) || (this.keeper && keeperRefusal(name, args));
                   if (out) {
                     this.log(`BLOCKED (outside the project) ${name}: ${describeCall(name, args)}`);
                     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: out } };
@@ -748,7 +929,7 @@ export class PM {
           ],
         },
         canUseTool: async (toolName, input, { signal }) => {
-          const out = outside(toolName, input);
+          const out = outside(toolName, input) || (this.keeper && keeperRefusal(toolName, input));
           if (out) return { behavior: "deny", message: out };
           if (toolName.startsWith("mcp__") || !needsAsk(toolName, input)) return { behavior: "allow", updatedInput: input };
           const reason = PM_APPROVAL === "risky" ? riskReason(toolName, input) || "" : "";
@@ -769,6 +950,8 @@ export class PM {
     // Studio's commands, through a hook.
     access.hooks = {
       ...(access.hooks || {}),
+      // Claude Code is about to compact: keep a trail of what happened.
+      PreCompact: [{ hooks: [async () => (this.logStretch("before compaction"), {})] }],
       PostToolUse: [
         {
           hooks: [
@@ -887,7 +1070,7 @@ export class PM {
         max_tokens: 16000,
         system: this.systemText(),
         tools: this.toolList(),
-        messages: this.api,
+        messages: this.apiMessages(),
         output_config: { effort },
         cache_control: { type: "ephemeral" },
       };

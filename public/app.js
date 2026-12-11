@@ -414,6 +414,7 @@
 
   function emptyHint() {
     const l = leads.find((x) => x.id === agent);
+    if (l?.keeper) return `<p class="hint">I'm Git Keeper. Every so often I check each project's git status and commit what has changed, once its tests pass. I never push or rewrite history. Ask me to check now, or tell me how a project is tested.</p>`;
     if (l) return `<p class="hint">I'm the lead for ${esc(l.name)}. I only work on this project, and I remember it separately from the main PM. Ask me anything about it; the main PM can hand me work too.</p>`;
     return `<p class="hint">I'm your Project Manager. Click something in the page and tell me what you want changed, or ask for a whole new page. Everything I do is a step you can undo.${leads.length ? " Each project also has its own lead: pick one above to talk to it, or ask me to." : ""}</p>`;
   }
@@ -422,13 +423,14 @@
   function renderAgents() {
     const sel = $("#pm-agent");
     const mark = (id, l) => (l?.waiting ? " ⏳" : l?.busy ? " ●" : unread.has(id) ? " •" : "");
-    sel.innerHTML = `<option value="pm">Main PM${mark("pm")}</option>` + leads.map((l) => `<option value="${esc(l.id)}">Lead: ${esc(l.name)}${mark(l.id, l)}</option>`).join("");
+    sel.innerHTML = `<option value="pm">Main PM${mark("pm")}</option>` + leads.map((l) => `<option value="${esc(l.id)}">${l.keeper ? "" : "Lead: "}${esc(l.name)}${mark(l.id, l)}</option>`).join("");
     sel.value = agent;
     sel.classList.toggle("hidden", !leads.length);
     $("#pm-title").classList.toggle("hidden", !!leads.length);
     const l = leads.find((x) => x.id === agent);
     $("#pm-lead").classList.toggle("hidden", !l);
-    if (l) $("#pm-lead").innerHTML = `Project lead for <strong>${esc(l.name)}</strong>, locked to it. <span class="hint">${esc(l.root)}</span>`;
+    if (l?.keeper) $("#pm-lead").innerHTML = `Git Keeper: commits projects whose tests pass. <span class="hint">Never pushes.</span>`;
+    else if (l) $("#pm-lead").innerHTML = `Project lead for <strong>${esc(l.name)}</strong>, locked to it. <span class="hint">${esc(l.root)}</span>`;
   }
   async function switchAgent(id) {
     agent = id || "pm";
@@ -522,7 +524,7 @@
       $("#model").value = S.pm.model;
       $("#effort").value = S.pm.effort;
     }
-    const who = agent === "pm" ? "the PM" : `the ${leads.find((x) => x.id === agent)?.name || "project"} lead`;
+    const who = agent === "pm" ? "the PM" : agent === "keeper" ? "Git Keeper" : `the ${leads.find((x) => x.id === agent)?.name || "project"} lead`;
     const full = !!info?.fullAccess;
     $("#full-access").classList.toggle("hidden", !full);
     $("#pm-access").classList.toggle("hidden", !full);
@@ -998,7 +1000,7 @@
     pointer = p;
     renderPointer();
   }
-  window.AnvilStudio = { switchAgent: (id) => switchAgent(id), agent: () => agent, agentName: () => (agent === "pm" ? "Main PM" : `${leads.find((x) => x.id === agent)?.name || agent} lead`), act, toast, setPointer, railButtons, pickTool, beforeUndo: (fn) => undoWaits.push(fn), getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
+  window.AnvilStudio = { switchAgent: (id) => switchAgent(id), agent: () => agent, agentName: () => (agent === "pm" ? "Main PM" : agent === "keeper" ? "Git Keeper" : `${leads.find((x) => x.id === agent)?.name || agent} lead`), act, toast, setPointer, railButtons, pickTool, beforeUndo: (fn) => undoWaits.push(fn), getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
 
   // Backend on the backend machine: show whether it's reachable.
   fetch("api/info")
