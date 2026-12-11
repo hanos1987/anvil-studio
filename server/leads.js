@@ -76,7 +76,7 @@ export class LeadHub {
     return this.all().map((l) => {
       const last = [...l.display].reverse().find((e) => e.role === "pm" && (e.text || e.error));
       const waiting = l.display.some((e) => (e.approvals || []).some((a) => a.state === "pending"));
-      return { id: l.id, name: l.project.name, root: l.project.root, busy: l.busy, waiting, queued: l.queue.length, ...l.modelCfg(), messages: l.display.length, last: last ? (last.text || last.error).slice(0, 200) : "", lastAt: last?.at || null };
+      return { id: l.id, name: l.project.name, root: l.project.root, busy: l.busy, busy_for_seconds: l.busySince ? Math.round((Date.now() - l.busySince) / 1000) : 0, waiting, queued: l.queue.length, ...l.modelCfg(), messages: l.display.length, last: last ? (last.text || last.error).slice(0, 200) : "", lastAt: last?.at || null };
     });
   }
 
@@ -146,6 +146,42 @@ export class LeadHub {
     }
   }
 
+  // A lead's chat as it stands, without starting a turn: what it was asked,
+  // what it said, and the commands it ran. Newest last, cut to max_chars.
+  readChat(key, maxChars = 20000) {
+    const lead = this.find(key);
+    const lines = lead.display.map((e) => {
+      const at = (e.at || "").slice(5, 16).replace("T", " ");
+      if (e.role === "user") return `[${at}] ${e.from === "pm" ? "Main PM" : e.from ? `(${e.from})` : "Person"}${e.queued ? " (queued)" : ""}${e.dropped ? " (not sent)" : ""}: ${e.text}`;
+      if (e.role === "lead") return `[${at}] Report from ${e.from}: ${e.text}`;
+      const did = (e.actions || []).map((a) => `${a.name}${a.ok ? "" : " (failed)"}`);
+      return `[${at}] Lead: ${e.text || (did.length || e.error ? "" : "(nothing yet)")}${did.length ? `\n  ran: ${did.join(", ")}` : ""}${e.error ? `\n  error: ${e.error}` : ""}`;
+    });
+    let out = "";
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (out.length + lines[i].length + 1 > maxChars) {
+        out = `… (${i + 1} earlier entries left out)\n` + out;
+        break;
+      }
+      out = lines[i] + "\n" + out;
+    }
+    const head = `${lead.project.name} lead: ${lead.busy ? `working, busy_for_seconds ${Math.round((Date.now() - lead.busySince) / 1000)}` : "idle"}.`;
+    return `${head}\n${out.trim() || "(empty chat)"}`;
+  }
+
+  // Stops a lead's running turn (a hung or runaway one). Queued messages
+  // stay unless clearQueue.
+  cancel(key, { clearQueue = false } = {}) {
+    const lead = this.find(key);
+    const busyFor = lead.busySince ? Math.round((Date.now() - lead.busySince) / 1000) : 0;
+    const was = lead.busy;
+    if (was) lead.stop();
+    const dropped = clearQueue ? lead.dropQueued() : 0;
+    this.log(lead, "pm→lead", was ? "(stopped its turn)" : "(stop: it was idle)");
+    this.changed();
+    return JSON.stringify({ cancelled: was, busy_for_seconds: busyFor, queued_removed: dropped, queued_left: lead.queue.length });
+  }
+
   status(key) {
     const rows = key ? [this.list().find((r) => r.id === this.find(key).id)] : this.list();
     if (!rows.length) return "No leads yet. Each project brought in with project_import gets one.";
@@ -154,7 +190,8 @@ export class LeadHub {
         const lead = this.leads.get(r.id);
         const chan = this.channel(r.id, 4).map((c) => `    ${c.at.slice(5, 16).replace("T", " ")} ${c.dir}: ${c.text.replace(/\s+/g, " ").slice(0, 160)}`).join("\n");
         const sheet = lead.memory.sheet();
-        return `${r.id} "${r.name}" (${r.root}): ${r.busy ? (r.waiting ? "waiting for the person to allow a step" : "working") : "idle"}, model ${r.model}${r.own ? "" : " (same as the main PM)"}, effort ${r.effort}, ${r.messages} chat messages, memory ${sheet.lines.length} lines.${r.last ? `\n  Last said: ${r.last.replace(/\s+/g, " ")}` : ""}${chan ? `\n  Channel with you:\n${chan}` : ""}`;
+        const busy = r.busy ? `${r.waiting ? "waiting for the person to allow a step" : "working"}, busy_for_seconds ${r.busy_for_seconds}` : "idle";
+        return `${r.id} "${r.name}" (${r.root}): ${busy}${r.queued ? `, ${r.queued} message${r.queued === 1 ? "" : "s"} queued` : ""}, model ${r.model}${r.own ? "" : " (same as the main PM)"}, effort ${r.effort}, ${r.messages} chat messages, memory ${sheet.lines.length} lines.${r.last ? `\n  Last said: ${r.last.replace(/\s+/g, " ")}` : ""}${chan ? `\n  Channel with you:\n${chan}` : ""}`;
       })
       .join("\n\n");
   }

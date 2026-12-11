@@ -56,6 +56,9 @@ export const PM_APPROVAL = approvalMode();
 // updates its memory itself with the memory tools.
 const MEMORY_UPKEEP = !/^(0|off|false|no)$/i.test(process.env.PM_MEMORY_UPKEEP || "on");
 const MEMORY_MODEL = process.env.PM_MEMORY_MODEL || "claude-haiku-5-5";
+// Lead reports start a turn of the idle main PM (debounced).
+const WAKE_ON_REPORT = !/^(0|off|false|no)$/i.test(process.env.PM_WAKE_ON_REPORT || "on");
+const WAKE_DEBOUNCE_MS = Number(process.env.PM_WAKE_DEBOUNCE_MS) || 20000;
 
 const system = (role) => `You are ${role} inside Anvil Studio, a workspace where a person and you build things together, side by side. The person watches every change land live.
 
@@ -100,7 +103,12 @@ const LEADS_NOTE = `
 
 Project leads: every project brought into Studio gets its own Project Lead, a Claude locked to that project with its own memory. You're the main PM and work across all of them.
 - Hand project-specific work and questions to that project's lead with ask_lead (it does the work and answers you). list_leads and get_lead_status show who's there and what they're doing. Quick, cross-project or workspace-wide things you can still do yourself.
-- Leads write to you with report_to_pm; their messages come in under [Reports from project leads] in the person's next message. Read them and pass on what matters.
+- Leads write to you with report_to_pm, and an ask_lead sent with wait: false answers the same way. Reports reach you under [Reports from project leads]: in your next turn, at your next step if you're working, or in a turn of their own if you're idle (that turn isn't from the person). Read them, act if something needs it, and tell the person only what matters, in a line or two.
+- To see what a lead has actually been doing, read its chat with read_lead_chat instead of guessing or sending it a new message; reading never interrupts it.
+- get_lead_status gives busy_for_seconds, the real time its current turn has been running. Trust that number: if it's many minutes for something that should be quick, it is stuck, not slow. Stop it with cancel_lead and tell the person plainly that it looked hung and you stopped it, instead of repeating "still working".
+- Keep track of what each project is doing so you can answer questions about it without asking first, and step in (ask_lead) if one seems stuck, unclear, or drifting from what the person wants. Don't micromanage; act when it's useful.
+- When the person wants something NEW that isn't part of an existing project, start it yourself (project_import, or project_create with an initial task) rather than cramming it into an unrelated project or asking them to set it up.
+- If the person says usage is spiking and wants things moved to a cheaper model (or back), use set_lead_model on each affected lead (project "all" for every lead).
 - Keep your own memory project-level: the person's rules, how they work, cross-project decisions, and one short line per project. The details of each project live in its lead's memory, which you can't read; ask the lead.`;
 
 const leadNote = (p) => `
@@ -172,6 +180,7 @@ export class PM {
     this.hub = opts.hub || null;
     this.memory = opts.memory || memory.main();
     this.inbox = []; // main PM: lead reports waiting for its next turn
+    this.wakeTimer = null;
     this.file = path.join(dataDir, "chat.json");
     // Every event carries whose it is, so tabs show the right chat.
     this.broadcast = (event, data) => broadcast(event, { ...data, agent: this.id });
@@ -377,10 +386,25 @@ export class PM {
 
   // A lead's report to the main PM: shown in its chat now, and handed to it
   // with the person's next message.
+  // If the main PM is idle it gets a turn of its own for them (after a short
+  // wait, so a burst of reports makes one turn). PM_WAKE_ON_REPORT=off waits
+  // for the person's next message instead.
   deliver(from, text) {
     const e = this.push({ role: "lead", from, text });
     this.inbox.push(e);
+    this.scheduleWake();
     return e;
+  }
+
+  scheduleWake() {
+    if (this.isLead || !WAKE_ON_REPORT || this.wakeTimer) return;
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = null;
+      if (!this.inbox.length) return;
+      if (this.busy) return; // it hears them at its next step, or wakes again when it finishes
+      this.send("(Not from the person: project leads sent reports. Read them, act if something needs it, and tell the person only what matters.)", null, { from: "wake" }).catch(() => {});
+    }, WAKE_DEBOUNCE_MS);
+    this.wakeTimer.unref?.();
   }
 
   // from: "pm" when the main PM is writing to a lead. Resolves with the reply
@@ -425,6 +449,8 @@ export class PM {
     const fresh = this.queue.filter((q) => !q.seen);
     fresh.forEach((q) => (q.seen = true));
     const parts = [];
+    const reports = this.isLead ? [] : this.inbox.splice(0);
+    if (reports.length) parts.push(`[Reports from project leads, arrived while you work]\n${reports.map((r) => `- ${r.from}: ${r.text}`).join("\n")}`);
     if (fresh.length) {
       const who = (q) => (q.from === "pm" ? "From the main PM: " : "");
       parts.push(`[New message from the person while you work. It will still get its own turn after this one; factor it in now if it changes what you should do:]\n${fresh.map((q) => `- ${who(q)}${keys.redact(q.entry.text)}`).join("\n")}`);
@@ -470,7 +496,9 @@ export class PM {
       this.busySince = null;
       this.status("");
       this.hub?.changed();
-      // The next queued message gets its own turn.
+      // The next queued message gets its own turn; reports that came in at
+      // the very end wake it again.
+      if (!this.queue.length && this.inbox.length) this.scheduleWake();
       const next = this.queue.shift();
       if (next) {
         next.entry.queued = false;

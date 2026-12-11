@@ -311,6 +311,7 @@
   function fmt(text) {
     return esc(text).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   }
+  const SYS_FROM = { wake: "📨 Reports from the leads came in", timer: "⏰ A timer went off", checkin: "🕑 Scheduled check-in" };
   function renderChat() {
     const box = $("#chat");
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -318,6 +319,8 @@
       chat
         .map((c) => {
           if (c.role === "lead") return `<div class="msg lead"><div class="from">📨 ${esc(c.from || "A lead")} to the PM</div>${fmt(c.text)}</div>`;
+          // Turns Studio started itself (lead reports, later timers and check-ins): a small line, not a bubble.
+          if (c.role === "user" && SYS_FROM[c.from]) return `<div class="msg sys">${SYS_FROM[c.from]}</div>`;
           if (c.role === "user") {
             const q = c.queued ? `<div class="queued-tag">Queued, runs after this turn <button class="unqueue" data-unqueue="${esc(String(c.id))}" title="Take it out of the queue">✕</button></div>` : c.dropped ? `<div class="queued-tag">${esc(c.dropped)}</div>` : "";
             return `<div class="msg user ${c.from === "pm" ? "from-pm" : ""} ${c.queued ? "queued" : ""} ${c.dropped ? "dropped" : ""}">${c.from === "pm" ? `<div class="ptr">From the main PM</div>` : ""}${c.pointer ? `<div class="ptr">📍 ${esc(c.pointer.label || c.pointer.id)}</div>\n` : ""}${fmt(c.text)}${q}</div>`;

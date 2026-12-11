@@ -372,27 +372,68 @@ export const ACTIONS = [
   {
     name: "get_lead_status",
     group: "leads",
-    description: "One lead's status: busy or idle, model, the last thing it said and the latest messages between you and it.",
+    description: "One lead's status: busy or idle with busy_for_seconds (how long its current turn has really been running), queued messages, model, the last thing it said and the latest messages between you and it.",
     input_schema: obj({ project: str("Project id or name") }, ["project"]),
     run: (ctx, a) => leadHub(ctx).status(a.project),
   },
   {
     name: "set_lead_model",
     group: "leads",
-    description: "Change which model (and effort) runs one project's lead. Leave model empty to use the main PM's model again.",
+    description: "Change which model (and effort) runs one project's lead, or every lead with project \"all\". Leave model empty to use the main PM's model again.",
     input_schema: obj(
       {
-        project: str("Project id or name"),
+        project: str("Project id or name, or \"all\""),
         model: str("Model id, or empty for the main PM's", { enum: ["", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"] }),
         effort: str("Effort level", { enum: ["", "low", "medium", "high", "xhigh", "max"] }),
       },
       ["project"],
     ),
     run: (ctx, a) => {
-      const lead = leadHub(ctx).find(a.project);
-      const cfg = lead.setModel({ model: a.model, effort: a.effort });
-      leadHub(ctx).changed();
-      return `The ${lead.project.name} lead runs ${cfg.model}${cfg.own ? "" : " (the main PM's model)"}, effort ${cfg.effort}.`;
+      const hub = leadHub(ctx);
+      const list = String(a.project).trim().toLowerCase() === "all" ? hub.all() : [hub.find(a.project)];
+      if (!list.length) throw new Error("There are no leads yet.");
+      const out = list.map((lead) => {
+        const cfg = lead.setModel({ model: a.model, effort: a.effort });
+        return `The ${lead.project.name} lead runs ${cfg.model}${cfg.own ? "" : " (the main PM's model)"}, effort ${cfg.effort}.`;
+      });
+      hub.changed();
+      return out.join("\n");
+    },
+  },
+  {
+    name: "read_lead_chat",
+    group: "leads",
+    description: "Read a lead's chat as it stands: what it was asked, what it said and the commands it ran, newest last. Doesn't interrupt it or start a turn. Use it to see what a lead is really doing instead of asking it.",
+    input_schema: obj({ project: str("Project id or name"), max_chars: num("Most characters to return, newest kept (default 20000)") }, ["project"]),
+    run: (ctx, a) => leadHub(ctx).readChat(a.project, Math.max(500, Math.min(Number(a.max_chars) || 20000, 100000))),
+  },
+  {
+    name: "cancel_lead",
+    group: "leads",
+    description: "Stop a lead's current turn, for one that looks hung (busy_for_seconds far past what the job needs) or is going the wrong way. Its queued messages stay unless clear_queue. Tell the person you stopped it and why.",
+    input_schema: obj({ project: str("Project id or name"), clear_queue: { type: "boolean", description: "Also drop its queued messages" } }, ["project"]),
+    run: (ctx, a) => leadHub(ctx).cancel(a.project, { clearQueue: !!a.clear_queue }),
+  },
+  {
+    name: "project_create",
+    group: "leads",
+    description: "Start a brand-new project: makes its folder, brings it into Studio (which gives it a lead) and, with initial_task, hands the lead its first job without waiting. Use it when the person wants something new that isn't part of an existing project.",
+    input_schema: obj({ name: str("Short project name"), root: str("Folder to make (default: a new folder named after it in the work folder)"), initial_task: str("The lead's first job, with the context it needs") }, ["name"]),
+    run: async (ctx, a) => {
+      const name = String(a.name || "").trim().slice(0, 60);
+      if (!name) throw new Error("Give the project a name.");
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project";
+      const base = process.env.PM_FULL_ACCESS && /^(1|true|yes|on)$/i.test(process.env.PM_FULL_ACCESS) ? process.env.PM_WORKDIR || os.homedir() : path.join(path.dirname(ctx.assetDir), "projects");
+      const root = path.resolve(a.root ? String(a.root) : path.join(base, slug));
+      if ((ctx.ws.state.projects || []).some((p) => p.root === root)) throw new Error(`${root} is already a project in Studio. Use ask_lead with it.`);
+      const existed = fs.existsSync(root);
+      if (existed && fs.readdirSync(root).length) throw new Error(`${root} already has files in it. Bring it in with project_import instead.`);
+      fs.mkdirSync(root, { recursive: true });
+      const imported = await runAction(ctx, "project_import", { path: root, name, copy_media: false });
+      const proj = (ctx.ws.state.projects || []).find((p) => p.root === root);
+      let task = "";
+      if (a.initial_task && proj) task = "\n" + (await leadHub(ctx).ask(proj.id, a.initial_task, { wait: false, from: ctx.by === "you" ? null : "pm" }));
+      return `Made ${root}${existed ? " (it was there, empty)" : ""}. ${imported.split("\n")[0]}${task}`;
     },
   },
   {
