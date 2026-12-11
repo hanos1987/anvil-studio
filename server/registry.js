@@ -10,6 +10,7 @@ import * as projects from "./projects.js";
 import * as viewer from "./viewer.js";
 import * as imagedoc from "./imagedoc.js";
 import * as airedraw from "./airedraw.js";
+import * as memory from "./memory.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -54,6 +55,46 @@ function fmtSize(n) {
 }
 
 export const ACTIONS = [
+  // ---- Memory: the cheat sheet in every prompt, notes and old chats ----
+  {
+    name: "memory_search",
+    group: "memory",
+    description: "Search your memory: the cheat sheet, the notes and every chat (this one and cleared ones) for a few words. Gives refs to read with memory_read. Use it before answering about earlier work, decisions or anything the person mentions from before.",
+    input_schema: obj({ query: str("A few words to look for"), limit: num("Most results, default 8") }, ["query"]),
+    run: (ctx, a) => {
+      const hits = memory.search(a.query, a.limit || 8);
+      if (!hits.length) return `Nothing in memory matches "${a.query}". Try other words.`;
+      return hits.map((h) => `${h.ref} (${h.when || "?"}): ${h.snippet}`).join("\n");
+    },
+  },
+  {
+    name: "memory_read",
+    group: "memory",
+    description: "Read from memory by ref: a note's name (or note:name), sheet:m3 for a cheat-sheet line and its note, or chat:<name>#<n> for that part of an old chat (from memory_search).",
+    input_schema: obj({ ref: str("Note name or a ref from memory_search") }, ["ref"]),
+    run: (ctx, a) => memory.read(a.ref),
+  },
+  {
+    name: "memory_write",
+    group: "memory",
+    description: "Save details in a memory note (markdown, one note per topic): decisions and why, facts, numbers, file names, what's left to do. append adds to the end; otherwise the note is replaced, so read it first. Point a cheat-sheet line at it with cheat_sheet_update note.",
+    input_schema: obj({ note: str("Short name, like camera-rig"), title: str("Title for a new note"), content: str("Markdown"), append: { type: "boolean", description: "Add to the end instead of replacing" } }, ["note", "content"]),
+    run: (ctx, a) => `Saved note ${memory.writeNote(a)}.`,
+  },
+  {
+    name: "memory_delete_note",
+    group: "memory",
+    description: "Delete a memory note. Only when the person asks.",
+    input_schema: obj({ note: str("Note name") }, ["note"]),
+    run: (ctx, a) => `Deleted note ${memory.deleteNote(a.note)}.`,
+  },
+  {
+    name: "cheat_sheet_update",
+    group: "memory",
+    description: "Add or change a line on the cheat sheet that's in your prompt every turn (matched by id, or by key). Keep it terse: key is 2-4 words, text under 120 characters, just enough to know the topic exists; details go in a note. kind: topic, decision, rule (a standing instruction in the person's own words) or todo. pin keeps a line when space runs out. remove takes a line off (rules and pinned lines only the person can remove).",
+    input_schema: obj({ id: str("Line id like m3, to change it"), key: str("2-4 words"), text: str("Under 120 characters"), kind: str("Kind", { enum: ["topic", "decision", "rule", "todo"] }), note: str("Note name with the details"), pin: { type: "boolean", description: "Keep it when space runs out" }, remove: { type: "boolean", description: "Take the line off" } }),
+    run: (ctx, a) => memory.updateLine(a, ctx.by),
+  },
   // ---- Workspace ----
   {
     name: "get_state",

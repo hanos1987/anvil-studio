@@ -133,6 +133,7 @@
         reply({ error: err.message || String(err) });
       }
     });
+    es.addEventListener("memory", () => window.dispatchEvent(new Event("anvil-memory")));
     es.addEventListener("pm_status", (e) => {
       const st = JSON.parse(e.data);
       busy = st.busy;

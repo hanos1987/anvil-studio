@@ -11,6 +11,7 @@ import * as docmod from "./doc.js";
 import * as viewer from "./viewer.js";
 import * as imagedoc from "./imagedoc.js";
 import * as airedraw from "./airedraw.js";
+import * as memory from "./memory.js";
 import { workdirProblem, PM, MODELS, PM_BACKEND, FULL_ACCESS, PM_WORKDIR, PM_APPROVAL } from "./pm.js";
 import * as web from "./web.js";
 import { makeAuth } from "./auth.js";
@@ -42,6 +43,7 @@ viewer.prune();
 imagedoc.setup({ broadcast, clients: () => clients.size, dir: path.join(dataDir, "images") });
 const ws = new Workspace(dataDir);
 const pm = new PM(ws, dataDir, assetDir, broadcast);
+memory.setup({ dir: path.join(dataDir, "memory"), broadcast, current: () => pm.display });
 let stateTimer = null;
 ws.on("change", () => {
   // Coalesce bursts of changes into one push.
@@ -179,6 +181,22 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && p === "/api/actions") return send(res, 200, catalog());
     if (req.method === "GET" && p === "/api/models") return send(res, 200, MODELS);
     if (req.method === "GET" && p === "/api/info") return send(res, 200, { backend: backendConfigured(), auth: auth.enabled, pm: pm.modeInfo() });
+    // The Memory panel reads here; its edits go through the memory_* commands.
+    if (req.method === "GET" && p === "/api/memory") return send(res, 200, memory.overview());
+    if (req.method === "GET" && p === "/api/memory/read") {
+      try {
+        return send(res, 200, { ok: true, text: memory.read(url.searchParams.get("ref") || "") });
+      } catch (err) {
+        return send(res, 404, { ok: false, error: err.message });
+      }
+    }
+    if (req.method === "GET" && p === "/api/memory/search") {
+      try {
+        return send(res, 200, { ok: true, hits: memory.search(url.searchParams.get("q") || "", 20) });
+      } catch (err) {
+        return send(res, 400, { ok: false, error: err.message });
+      }
+    }
     if (req.method === "GET" && p === "/api/chat") return send(res, 200, { display: pm.display, busy: pm.busy });
     if (req.method === "GET" && p === "/api/source") return send(res, 200, web.stripIds(ws.state.web.html), "text/plain; charset=utf-8");
     if (req.method === "GET" && (p === "/api/doc/export.md" || p === "/api/doc/export.html")) {

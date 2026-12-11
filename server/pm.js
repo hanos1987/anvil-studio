@@ -11,6 +11,7 @@ import { runActionRich, toolDefs } from "./registry.js";
 import * as web from "./web.js";
 import * as scene from "./scene.js";
 import * as docmod from "./doc.js";
+import * as memory from "./memory.js";
 
 export const MODELS = [
   { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
@@ -43,6 +44,11 @@ const PC_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "
 const SAFE_TOOLS = ["WebSearch"];
 const GATED = new Set(["Bash", "Write", "Edit", "NotebookEdit"]);
 export const PM_APPROVAL = approvalMode();
+// Memory upkeep: after each turn a small model updates the cheat sheet and notes
+// (on the same subscription). PM_MEMORY_UPKEEP=off turns it off; the PM still
+// updates its memory itself with the memory tools.
+const MEMORY_UPKEEP = !/^(0|off|false|no)$/i.test(process.env.PM_MEMORY_UPKEEP || "on");
+const MEMORY_MODEL = process.env.PM_MEMORY_MODEL || "claude-haiku-5-5";
 
 const SYSTEM = `You are the Project Manager (PM) inside Anvil Studio, a workspace where a person and you build things together, side by side. The person watches every change land live.
 
@@ -219,6 +225,7 @@ export class PM {
   }
 
   clear() {
+    memory.archiveChat(this.display); // kept whole, and still searchable
     this.display = [];
     this.api = [];
     this.cliSession = null;
@@ -248,6 +255,7 @@ export class PM {
         this.save();
         await this.loop(pmEntry);
       }
+      if (!pmEntry.error) this.queueUpkeep(text, pmEntry);
     } catch (err) {
       const aborted = this.abort?.signal.aborted;
       if (!aborted) console.error("PM error:", err?.stack || err);
@@ -260,6 +268,32 @@ export class PM {
       this.status("");
       void userEntry;
     }
+  }
+
+  // ---- memory upkeep ----
+  queueUpkeep(user, pmEntry) {
+    if (!MEMORY_UPKEEP || (!pmEntry.text && !pmEntry.actions?.length)) return;
+    const ex = { user, reply: pmEntry.text || "", actions: (pmEntry.actions || []).map((a) => a.name) };
+    this.upkeeping = (this.upkeeping || Promise.resolve())
+      .then(() => this.upkeep(ex))
+      .catch((err) => this.log(`memory upkeep failed: ${err?.message || err}`));
+  }
+  async upkeep(ex) {
+    const prompt = memory.upkeepPrompt(ex);
+    const system = "You update a project manager's memory file. Reply with one JSON object and nothing else.";
+    let out = "";
+    if (PM_BACKEND === "cli") {
+      const env = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: "anvil-studio" };
+      delete env.ANTHROPIC_API_KEY;
+      for await (const m of query({ prompt, options: { model: MEMORY_MODEL, systemPrompt: system, env, tools: [], cwd: this.cliDir, permissionMode: "dontAsk", settingSources: [], maxTurns: 1 } })) {
+        if (m.type === "result" && typeof m.result === "string") out = m.result;
+        else if (m.type === "assistant") out = (m.message?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("") || out;
+      }
+    } else {
+      const r = await this.getClient().messages.create({ model: MEMORY_MODEL, max_tokens: 1500, system, messages: [{ role: "user", content: prompt }] });
+      out = r.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+    }
+    this.log(memory.applyUpkeep(out));
   }
 
   // ---- cli mode: Claude Agent SDK on a Claude subscription ----
@@ -359,7 +393,8 @@ export class PM {
         options: {
           model,
           effort,
-          systemPrompt: SYSTEM + (FULL_ACCESS ? FULL_NOTE : LIMITED_NOTE),
+          // The memory block is rebuilt every turn, so compaction can't lose it.
+          systemPrompt: SYSTEM + (FULL_ACCESS ? FULL_NOTE : LIMITED_NOTE) + memory.promptBlock(),
           env,
           ...Object.fromEntries(Object.entries(access).filter(([k]) => k !== "extraAllowed")),
           mcpServers: { [MCP_NAME]: createSdkMcpServer({ name: MCP_NAME, version: "0.4.0", tools: mcp.tools }) },
@@ -441,7 +476,7 @@ export class PM {
       const params = {
         model,
         max_tokens: 16000,
-        system: SYSTEM,
+        system: SYSTEM + memory.promptBlock(),
         tools: toolDefs(),
         messages: this.api,
         output_config: { effort },

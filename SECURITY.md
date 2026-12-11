@@ -23,6 +23,12 @@ Please don't open a public issue for a security problem. Use GitHub's **private 
 - Content you load (web pages, models, text) is shown to the PM. Treat it like any input to an AI agent: it could try to steer the PM. Don't give the PM capabilities you wouldn't want an untrusted page to trigger.
 - `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` are credentials. Keep them in an env file with mode 600, never in the repo.
 
+## PM memory
+
+- The PM's cheat sheet, notes and every chat transcript (including cleared chats) are stored as plain files in `ANVIL_DATA/memory`. Treat that folder as private: it holds whatever you told the PM.
+- `data/` is git-ignored. Never commit `ANVIL_DATA` or copy it into a public repo. Delete files there (or use the Memory panel) to make the PM forget.
+- The after-turn memory pass sends the latest exchange to a small model on your own Claude account. `PM_MEMORY_UPKEEP=off` turns it off.
+
 ## The backend agent and `ALLOW_SCRIPTS`
 
 - The agent requires a shared bearer token (`AGENT_TOKEN`, 16+ characters, compared in constant time). Studio sends it as `BACKEND_TOKEN`.
