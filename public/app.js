@@ -1,0 +1,934 @@
+// Anvil Studio client. It holds no state of its own: everything comes from
+// the server over /api/events, and every control calls a registry command
+// through /api/action, the same commands the PM uses.
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => [...document.querySelectorAll(s)];
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+  let S = null; // last state from the server
+  let lastRev = -1;
+  let pointer = null; // what the person last clicked, attached to the next message
+  let chat = [];
+  let lastMode = null;
+  let busy = false;
+  let paneSetters = {};
+  let captureHandler = null; // set by scene3d.js
+  const listeners = []; // other scripts (scene3d.js) and panes hook state updates here
+  const frame = $("#frame");
+
+  const MODE_LABELS = { doc: "Doc", web: "Web", image: "Image", app: "App", "3d": "3D", cad: "CAD" };
+  const TOOL_LABELS = { select: "Select", interact: "Interact", text: "Text", move: "Move", rotate: "Rotate", scale: "Scale", brush: "Brush", measure: "Measure", eraser: "Eraser", fill: "Fill", rect_select: "▭ Select", ellipse_select: "◯ Select", lasso: "Lasso", wand: "Wand", crop: "Crop", eyedropper: "Picker", hand: "Hand" };
+  const PLACEHOLDERS = {
+    app: ["App mode", "A live app builder: the same page tools as Web mode, plus a running app preview and its logs. Coming after Web mode settles."],
+    cad: ["CAD mode", "Parametric parts on the OpenCascade kernel (CadQuery or build123d, or FreeCAD headless). STEP and IGES in and out, STL out. Click a face and ask for a fillet."],
+  };
+
+  // ---------- server calls ----------
+  async function act(name, input = {}) {
+    const r = await fetch("api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, input }) });
+    const j = await r.json();
+    if (!j.ok) toast(j.error);
+    return j;
+  }
+  function toast(text, ok = false) {
+    const t = $("#toast");
+    t.textContent = text;
+    t.className = "show" + (ok ? " ok" : "");
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => (t.className = ""), 3200);
+  }
+  const toFrame = (msg) => frame.contentWindow?.postMessage({ source: "anvil-studio", ...msg }, "*");
+
+  // ---------- live updates ----------
+  function connect() {
+    const es = new EventSource("api/events");
+    es.onopen = () => $("#conn").classList.add("live");
+    es.onerror = () => $("#conn").classList.remove("live");
+    es.addEventListener("state", (e) => render(JSON.parse(e.data)));
+    es.addEventListener("chat", (e) => {
+      chat.push(JSON.parse(e.data).entry);
+      renderChat();
+    });
+    es.addEventListener("chat_update", (e) => {
+      const entry = JSON.parse(e.data).entry;
+      const i = chat.findIndex((c) => c.id === entry.id);
+      if (i >= 0) chat[i] = entry;
+      renderChat();
+    });
+    es.addEventListener("chat_reset", () => {
+      chat = [];
+      renderChat();
+    });
+    es.addEventListener("pm_mode", (e) => applyPmMode(JSON.parse(e.data)));
+    // The PM asked to see the viewport: scene3d.js renders it and posts the pictures.
+    es.addEventListener("ui_pane", (e) => {
+      const { pane, open } = JSON.parse(e.data);
+      paneSetters[pane]?.(open);
+    });
+    es.addEventListener("capture", async (e) => {
+      const req = JSON.parse(e.data);
+      const reply = (body) => fetch("api/capture", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: req.id, ...body }) });
+      if (!captureHandler) return reply({ error: "This tab's 3D viewport didn't start (WebGL may be off in this browser)." });
+      try {
+        reply(await captureHandler(req));
+      } catch (err) {
+        reply({ error: `The viewport couldn't render: ${err.message}` });
+      }
+    });
+    // The PM edits an image: the pixel work runs here (imageengine.js) and the result goes back.
+    es.addEventListener("image_op", async (e) => {
+      const req = JSON.parse(e.data);
+      const reply = (body) => fetch("api/image/answer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: req.id, ...body }) });
+      if (!window.AnvilImage) return reply({ error: "This tab's image editor didn't load." });
+      if (document.hidden) await new Promise((r) => setTimeout(r, 1500)); // let a visible tab answer first
+      try {
+        const { doc, ...args } = req.args || {};
+        reply(await window.AnvilImage.apply(req.op, args, doc));
+      } catch (err) {
+        reply({ error: err.message || String(err) });
+      }
+    });
+    es.addEventListener("pm_status", (e) => {
+      const st = JSON.parse(e.data);
+      busy = st.busy;
+      $("#pm-status").textContent = st.text || "";
+      $("#send").classList.toggle("hidden", busy);
+      $("#stop").classList.toggle("hidden", !busy);
+      if (S) $("#doc-body").contentEditable = busy && S.mode === "doc" ? "false" : "true";
+    });
+  }
+
+  // ---------- render ----------
+  function render(state) {
+    const first = !S;
+    S = state;
+
+    $("#modes").innerHTML = state.modes
+      .map((m) => `<button data-mode="${m}" class="${m === state.mode ? "on" : ""} ${["doc", "web", "image", "3d"].includes(m) ? "" : "soon"}">${MODE_LABELS[m]}</button>`)
+      .join("");
+    $("#tools").innerHTML = state.tools.map((t) => `<button data-tool="${t}" class="${t === state.tool ? "on" : ""}">${TOOL_LABELS[t] || t}</button>`).join("");
+    $("#undo").disabled = !state.canUndo;
+    $("#redo").disabled = !state.canRedo;
+    $("#model").value = state.pm.model;
+    $("#effort").value = state.pm.effort;
+
+    // Modes: Web shows the page preview, 3D the viewport, the rest a placeholder.
+    const isWeb = state.mode === "web";
+    const is3d = state.mode === "3d";
+    const isDoc = state.mode === "doc";
+    const isImage = state.mode === "image";
+    $$("#center > .tabs > button").forEach((b) => {
+      if (b.dataset.tab === "code") b.classList.toggle("hidden", !isWeb);
+      if (b.dataset.tab === "preview") {
+        b.classList.toggle("hidden", !isWeb && !is3d && !isDoc && !isImage);
+        b.textContent = is3d ? "Viewport" : isDoc ? "Document" : isImage ? "Image" : "Preview";
+      }
+    });
+    $("#devices").classList.toggle("hidden", !isWeb);
+    $("#left-first").textContent = is3d ? "Scene" : isDoc ? "Outline" : isImage ? "Image" : "Page";
+    $("#outline").classList.toggle("hidden", is3d);
+    $("#scene-list").classList.toggle("hidden", !is3d);
+    $("#export").href = isDoc ? "api/doc/export.html" : "api/export";
+    $("#export").textContent = isDoc ? "Export .html" : "Export";
+    $("#export").title = isDoc ? "Download the document as a web page (opens in Word too)" : "Download the page as index.html";
+    $("#export-md").classList.toggle("hidden", !isDoc);
+    renderDoc(state);
+    if (!isWeb && !is3d && !isDoc && !isImage) {
+      const [h, p] = PLACEHOLDERS[state.mode];
+      $("#mode-placeholder").innerHTML = `<div class="placeholder-card"><h2>${h}</h2><p>${p}</p><p class="hint">Not built yet. Web and 3D modes come first. Switch back with the mode switch, or ask the PM.</p></div>`;
+      showCenter("mode-placeholder");
+    } else if (state.mode !== lastMode || !$("#mode-placeholder").classList.contains("hidden")) showCenter("preview");
+    lastMode = state.mode;
+    renderSceneList();
+
+    // Outline
+    if (isDoc) $("#outline").innerHTML = docOutline(state.doc);
+    else if (isImage) $("#outline").innerHTML = `<p class="hint">${state.image ? `${esc(state.image.title)}, ${state.image.width}×${state.image.height}, ${state.image.layers.length} layer${state.image.layers.length === 1 ? "" : "s"}. The layers are on the right of the picture.` : "No image open."}</p>`;
+    else $("#outline").innerHTML = state.outline
+      .split("\n")
+      .map((line) => {
+        const m = line.match(/^(\s*)\[(e\d+)\]\s(.*)$/);
+        if (!m) return `<div class="row hint">${esc(line)}</div>`;
+        const depth = m[1].length / 2;
+        return `<div class="row ${m[2] === state.selected ? "sel" : ""}" data-id="${m[2]}" style="padding-left:${4 + depth * 12}px"><span class="id">${m[2]}</span> ${esc(m[3])}</div>`;
+      })
+      .join("");
+
+    // History
+    $("#history").innerHTML =
+      state.history
+        .slice()
+        .reverse()
+        .map((h) => `<div class="step"><span class="by ${h.by}">${h.by === "pm" ? "PM" : "you"}</span>#${h.id} ${esc(h.label)}<div class="when">${new Date(h.at).toLocaleTimeString()}</div></div>`)
+        .join("") || `<p class="hint">No steps yet. Every change you or the PM make shows up here.</p>`;
+
+    // Selection bar
+    $("#selinfo").textContent = state.selectedInfo ? `Selected: ${state.selectedInfo.path.join("  ›  ")}` : "Click anything in the page to point at it.";
+
+    renderAssets();
+    renderFlow();
+    for (const fn of listeners) fn(state);
+
+    // Preview: reload when the page content changed; keep the scroll spot.
+    if (state.rev !== lastRev) {
+      lastRev = state.rev;
+      reloadFrame();
+    } else {
+      toFrame({ type: "tool", tool: state.tool });
+      toFrame({ type: "select", id: state.selected });
+    }
+    if (first) loadCode();
+  }
+
+  let scrollKeep = 0;
+  function reloadFrame() {
+    try {
+      scrollKeep = frame.contentWindow?.scrollY || 0;
+    } catch {}
+    frame.src = `preview?rev=${lastRev}`;
+  }
+  frame.addEventListener("load", () => {
+    try {
+      frame.contentWindow.scrollTo(0, scrollKeep);
+    } catch {}
+    if (S) {
+      toFrame({ type: "tool", tool: S.tool });
+      toFrame({ type: "select", id: S.selected });
+    }
+  });
+
+  // ---------- preview events ----------
+  window.addEventListener("message", async (e) => {
+    const m = e.data || {};
+    if (m.source !== "anvil-preview") return;
+    if (m.type === "pick") {
+      await act("web_select", { id: m.id });
+      const line = (S?.outline || "").split("\n").find((l) => l.includes(`[${m.id}]`));
+      pointer = { id: m.id, x: m.x, y: m.y, rect: m.rect, label: line ? line.trim() : m.id };
+      renderPointer();
+    }
+    if (m.type === "text") await act("web_set_text", { id: m.id, text: m.text });
+    if (m.type === "drop") await act("asset_place", { asset_id: m.assetId, target_id: m.id, position: "append" });
+    if (m.type === "notice") toast(m.text);
+  });
+
+  function renderPointer() {
+    const el = $("#pointer");
+    if (!pointer) return el.classList.add("hidden");
+    el.classList.remove("hidden");
+    el.innerHTML = `📍 <span>${esc(pointer.label)}</span><button title="Don't attach">✕</button>`;
+    el.querySelector("button").onclick = () => {
+      pointer = null;
+      renderPointer();
+    };
+  }
+
+  // ---------- chat ----------
+  function fmt(text) {
+    return esc(text).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+  function renderChat() {
+    const box = $("#chat");
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    box.innerHTML =
+      chat
+        .map((c) => {
+          if (c.role === "user") return `<div class="msg user">${c.pointer ? `<div class="ptr">📍 ${esc(c.pointer.label || c.pointer.id)}</div>\n` : ""}${fmt(c.text)}</div>`;
+          const chips = (c.actions || []).map((a) => `<span class="chip ${a.ok ? "" : "bad"} ${a.pc ? "pc" : ""}" title="${esc(a.input)}${a.error ? "\n" + esc(a.error) : ""}">${esc(a.name)}</span>`).join("");
+          const body = c.text ? fmt(c.text) : c.error || !busy ? "" : '<span class="hint">…</span>';
+          const approvals = (c.approvals || []).map(renderApproval).join("");
+          const looks = (c.actions || []).flatMap((a) => a.looks || []);
+          const seen = looks.length ? `<div class="looks" title="What the PM saw">${looks.map((f) => `<img src="api/look/${esc(f)}" alt="What the PM saw" loading="lazy" data-mv="${esc(`api/look/${f}`)}">`).join("")}</div>` : "";
+          const shown = (c.actions || []).flatMap((a) => a.media || []);
+          const mediaHtml = shown.length ? `<div class="chat-media">${shown.map(chatMediaHtml).join("")}</div>` : "";
+          return `<div class="msg pm">${body}${mediaHtml}${chips ? `<div class="chips">${chips}</div>` : ""}${seen}${approvals}${c.error ? `<div class="err">${esc(c.error)}</div>` : ""}<div class="model">${esc(c.model || "")}</div></div>`;
+        })
+        .join("") || `<p class="hint">I'm your Project Manager. Click something in the page and tell me what you want changed, or ask for a whole new page. Everything I do is a step you can undo.</p>`;
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  // Pictures, sounds and clips the PM put in the chat. Click one to pop it out.
+  function chatMediaHtml(m) {
+    const cap = m.caption ? `<figcaption>${esc(m.caption)}</figcaption>` : "";
+    const key = esc(m.url);
+    if (m.type === "image") return `<figure class="cm"><img src="${key}" alt="${esc(m.name)}" loading="lazy" data-mv="${key}" title="Click to open">${cap}</figure>`;
+    if (m.type === "video") return `<figure class="cm cm-video" data-mv="${key}" title="Click to open"><video src="${key}#t=0.1" preload="metadata" muted playsinline></video><span class="cm-play">▶</span>${cap}</figure>`;
+    // No inline <audio>: the chat redraws as the PM writes, which would cut playback off.
+    return `<figure class="cm cm-audio" data-mv="${key}" title="Click to play"><div class="cm-audio-row"><span class="cm-audio-play">▶</span><span>🎵 ${esc(m.name)}</span></div>${cap}</figure>`;
+  }
+  // Every picture, sound and clip in the chat, in order, for the viewer's next / previous.
+  function chatGallery() {
+    const out = [];
+    for (const c of chat) {
+      if (c.role === "user") continue;
+      for (const a of c.actions || []) {
+        for (const m of a.media || []) out.push(m);
+        for (const f of a.looks || []) out.push({ url: `api/look/${f}`, type: "image", name: "What the PM saw", caption: "" });
+      }
+    }
+    // Shown media comes before looks inside one message, matching the layout.
+    return out;
+  }
+  async function addToMediaPane(m) {
+    const r = await fetch("api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "chat_show_media", input: { items: [{ source: m.url, type: m.type }], add_to_media: true } }) });
+    const j = await r.json();
+    if (!j.ok) toast(j.error || "Couldn't add it");
+    else toast("Added to the media pane.", true);
+    return !!j.ok;
+  }
+  function openViewer(list, url) {
+    if (!window.AnvilViewer) return window.open(url, "_blank", "noopener");
+    const i = Math.max(0, list.findIndex((m) => m.url === url));
+    window.AnvilViewer.open(list, i, { onAdd: addToMediaPane });
+  }
+  $("#chat").addEventListener("click", (e) => {
+    const t = e.target.closest("[data-mv]");
+    if (!t) return;
+    e.preventDefault();
+    openViewer(chatGallery(), t.dataset.mv);
+  });
+
+  const AP_STATE = { allowed: "Allowed", denied: "Denied", expired: "Not answered (Studio restarted)" };
+  function renderApproval(a) {
+    const detail = a.detail ? `<details><summary>Show ${a.tool === "Bash" ? "description" : "changes"}</summary><pre>${esc(a.detail)}</pre></details>` : "";
+    const btns =
+      a.state === "pending"
+        ? `<div class="ap-btns"><button class="btn primary" data-ap="${esc(a.id)}" data-allow="1">Allow</button><button class="btn" data-ap="${esc(a.id)}" data-allow="0">Deny</button><button class="btn" data-ap="${esc(a.id)}" data-allow="1" data-all="1" title="Allow this and every later command without asking until you clear the chat">Allow all this session</button></div>`
+        : `<div class="ap-state">${AP_STATE[a.state] || esc(a.state)}</div>`;
+    return `<div class="approval ${esc(a.state)}"><div class="ap-tool">${esc(a.tool)} on this PC${a.state === "pending" ? " wants to run:" : ""}</div><pre>${esc(a.text)}</pre>${a.reason ? `<div class="ap-why">Asking because it ${esc(a.reason)}.</div>` : ""}${detail}${btns}</div>`;
+  }
+  $("#chat").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-ap]");
+    if (!b) return;
+    b.parentElement.querySelectorAll("button").forEach((x) => (x.disabled = true));
+    const r = await fetch("api/chat/approve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: b.dataset.ap, allow: b.dataset.allow === "1", all: b.dataset.all === "1" }) });
+    if (!r.ok) toast((await r.json()).error);
+  });
+
+  function applyPmMode(info) {
+    const full = !!info?.fullAccess;
+    $("#full-access").classList.toggle("hidden", !full);
+    $("#pm-access").classList.toggle("hidden", !full);
+    $("#pm-workdir").textContent = (info?.workdir || "") + (info?.user ? ` as ${info.user}` : "");
+    $("#pm-workdir").title = info?.workdirProblem || "";
+    $("#pm-access").classList.toggle("problem", !!info?.workdirProblem);
+    if (info?.workdirProblem) toast(info.workdirProblem);
+    $("#allow-all").checked = !!info?.allowAll;
+    const ap = info?.approval || "risky";
+    $("#pm-approval").textContent = ap === "all" ? "asks before every command" : ap === "none" ? "never asks" : "asks only for risky steps";
+    $("#allow-all").parentElement.classList.toggle("hidden", ap === "none");
+    $("#msg").placeholder = full ? (ap === "all" ? "Ask the PM… it can also work on this computer (you allow each command)" : "Ask the PM… it can also work on this computer") : "Ask the PM… (click the page first to point at something)";
+  }
+  $("#allow-all").onchange = async (e) => {
+    const on = e.target.checked;
+    if (on && !confirm("Let the PM run even risky steps on this PC (deletes, installs, service restarts) without asking, until you clear the chat or Studio restarts?")) {
+      e.target.checked = false;
+      return;
+    }
+    const r = await fetch("api/pm/allow-all", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ on }) });
+    if (!r.ok) {
+      toast((await r.json()).error);
+      e.target.checked = !on;
+    }
+  };
+
+  async function sendMsg() {
+    const text = $("#msg").value.trim();
+    if (!text || busy) return;
+    await flushDoc(); // so the PM reads what the person just typed
+    $("#msg").value = "";
+    const r = await fetch("api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, pointer }) });
+    if (!r.ok) {
+      toast((await r.json()).error);
+      $("#msg").value = text;
+      return;
+    }
+    pointer = null;
+    renderPointer();
+  }
+  $("#send").onclick = sendMsg;
+  $("#stop").onclick = () => fetch("api/chat/stop", { method: "POST" });
+  $("#msg").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMsg();
+    }
+  });
+  $("#pm-clear").onclick = async () => {
+    if (!confirm("Clear the PM chat? The page and its history stay.")) return;
+    const r = await fetch("api/chat/clear", { method: "POST" });
+    if (!r.ok) toast((await r.json()).error);
+  };
+  // PM panel: docked on the right, resizable, width and open/closed kept between visits.
+  const PM_W_KEY = "anvilStudio.pmWidth";
+  const PM_OPEN_KEY = "anvilStudio.pmOpen";
+  const clampPmW = (w) => Math.round(Math.max(300, Math.min(w, Math.max(320, window.innerWidth - 420), 1000)));
+  function setPmWidth(w, save = true) {
+    const v = clampPmW(w);
+    document.documentElement.style.setProperty("--pm-w", v + "px");
+    if (save) localStorage.setItem(PM_W_KEY, String(v));
+  }
+  function setPmOpen(open) {
+    document.body.classList.toggle("pm-closed", !open);
+    $("#pm-open").classList.toggle("hidden", open);
+    localStorage.setItem(PM_OPEN_KEY, open ? "1" : "0");
+  }
+  // Left pane (Page / History / Commands) and the media pane fold away too.
+  const LEFT_KEY = "anvilStudio.leftOpen";
+  const MEDIA_KEY = "anvilStudio.mediaOpen";
+  function setLeftOpen(open) {
+    document.body.classList.toggle("left-closed", !open);
+    $("#left-toggle").classList.toggle("on", open);
+    $("#left-toggle").title = open ? "Hide the left pane" : "Show the left pane (Page, History, Commands)";
+    localStorage.setItem(LEFT_KEY, open ? "1" : "0");
+    window.dispatchEvent(new Event("resize"));
+  }
+  function setMediaOpen(open) {
+    document.body.classList.toggle("media-closed", !open);
+    $("#media-toggle").textContent = open ? "▾" : "▸";
+    $("#media-toggle").title = open ? "Fold the media pane away" : "Show the media pane";
+    localStorage.setItem(MEDIA_KEY, open ? "1" : "0");
+    window.dispatchEvent(new Event("resize"));
+  }
+  setLeftOpen(localStorage.getItem(LEFT_KEY) !== "0");
+  setMediaOpen(localStorage.getItem(MEDIA_KEY) !== "0");
+  $("#left-toggle").onclick = () => setLeftOpen(document.body.classList.contains("left-closed"));
+  $("#left-hide").onclick = () => setLeftOpen(false);
+  $("#media-toggle").onclick = () => setMediaOpen(document.body.classList.contains("media-closed"));
+  paneSetters = { left: setLeftOpen, media: setMediaOpen, pm: (o) => setPmOpen(o) };
+
+  setPmWidth(Number(localStorage.getItem(PM_W_KEY)) || 400, false);
+  setPmOpen(localStorage.getItem(PM_OPEN_KEY) !== "0");
+  window.addEventListener("resize", () => setPmWidth(Number(localStorage.getItem(PM_W_KEY)) || 400, false));
+  $("#pm-min").onclick = () => setPmOpen(false);
+  $("#pm-open").onclick = () => setPmOpen(true);
+  $("#pm-resize").addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const handle = e.currentTarget;
+    handle.setPointerCapture(e.pointerId);
+    document.body.classList.add("resizing");
+    const move = (ev) => setPmWidth(window.innerWidth - ev.clientX, false);
+    const up = (ev) => {
+      setPmWidth(window.innerWidth - ev.clientX);
+      document.body.classList.remove("resizing");
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  });
+  $("#pm-resize").addEventListener("dblclick", () => setPmWidth(400));
+
+  // ---------- top bar ----------
+  $("#modes").addEventListener("click", (e) => e.target.dataset.mode && act("set_mode", { mode: e.target.dataset.mode }));
+  $("#tools").addEventListener("click", (e) => e.target.dataset.tool && act("set_tool", { tool: e.target.dataset.tool }));
+  $("#undo").onclick = () => act("undo");
+  $("#redo").onclick = () => act("redo");
+  $("#model").onchange = () => act("set_pm_model", { model: $("#model").value });
+  $("#effort").onchange = () => act("set_pm_model", { effort: $("#effort").value });
+  document.addEventListener("keydown", (e) => {
+    const typing = ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
+    if (typing || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z") return;
+    e.preventDefault();
+    act(e.shiftKey ? "redo" : "undo");
+  });
+
+
+  // ---------- Doc mode ----------
+  // The page is a contenteditable editor. Typing autosaves through the
+  // doc_save command (one history step per minute of typing). Edits from the
+  // PM arrive with the state and replace the page when nothing local is
+  // waiting to be saved.
+  const docBody = $("#doc-body");
+  const docTitle = $("#doc-title");
+  let docServerHtml = null;
+  let docServerTitle = null;
+  let docDirty = false;
+  let docTimer = null;
+  let docSaving = null;
+  try {
+    document.execCommand("defaultParagraphSeparator", false, "p");
+  } catch {}
+
+  function setSaved(text, dirty) {
+    $("#doc-saved").textContent = text;
+    $("#doc-saved").classList.toggle("dirty", !!dirty);
+  }
+  function docChanged() {
+    docDirty = true;
+    setSaved("Editing…", true);
+    clearTimeout(docTimer);
+    docTimer = setTimeout(flushDoc, 800);
+  }
+  async function flushDoc() {
+    clearTimeout(docTimer);
+    if (docSaving) await docSaving;
+    if (!docDirty) return;
+    docDirty = false;
+    setSaved("Saving…", true);
+    const input = { html: docBody.innerHTML, title: docTitle.value.trim() || "Untitled document" };
+    docSaving = act("doc_save", input).then((j) => {
+      setSaved(j.ok ? "Saved" : "Not saved", !j.ok);
+      if (!j.ok) docDirty = true;
+    });
+    await docSaving;
+    docSaving = null;
+  }
+  docBody.addEventListener("input", docChanged);
+  docTitle.addEventListener("input", docChanged);
+  docTitle.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      docBody.focus();
+    }
+  });
+  window.addEventListener("beforeunload", () => {
+    if (docDirty) navigator.sendBeacon?.("api/action", new Blob([JSON.stringify({ name: "doc_save", input: { html: docBody.innerHTML, title: docTitle.value } })], { type: "application/json" }));
+  });
+
+  function renderDoc(state) {
+    const d = state.doc;
+    if (!d) return;
+    docBody.contentEditable = busy && state.mode === "doc" ? "false" : "true";
+    if (!docDirty && !docSaving && d.title !== docServerTitle && document.activeElement !== docTitle) docTitle.value = d.title;
+    docServerTitle = d.title;
+    if (d.html === docServerHtml) return;
+    docServerHtml = d.html;
+    if (docDirty || docSaving) return; // our own save is on its way and will win
+    const tmp = document.createElement("div");
+    tmp.innerHTML = d.html;
+    const mine = [...docBody.children];
+    const theirs = [...tmp.children];
+    const same = mine.length === theirs.length && mine.every((el, i) => el.tagName === theirs[i].tagName && el.textContent === theirs[i].textContent);
+    if (same) {
+      // Our own save came back: only copy over the block ids, keep the caret.
+      mine.forEach((el, i) => el.setAttribute("data-bid", theirs[i].getAttribute("data-bid")));
+      return;
+    }
+    docBody.innerHTML = d.html;
+  }
+
+  function docOutline(d) {
+    if (!d) return "";
+    const tmp = document.createElement("div");
+    tmp.innerHTML = d.html;
+    const heads = [...tmp.children].filter((el) => /^H[1-4]$/.test(el.tagName) && el.textContent.trim());
+    const rows = heads
+      .map((h) => `<div class="row" data-bid="${esc(h.getAttribute("data-bid"))}" style="padding-left:${4 + (Number(h.tagName[1]) - 1) * 12}px">${esc(h.textContent.trim().slice(0, 80))}</div>`)
+      .join("");
+    return (rows || `<p class="hint">Headings in the document show up here.</p>`) + `<p class="hint">${d.words} words</p>`;
+  }
+  $("#outline").addEventListener("click", (e) => {
+    const bid = e.target.closest("[data-bid]")?.dataset.bid;
+    if (!bid || S?.mode !== "doc") return;
+    docBody.querySelector(`[data-bid="${CSS.escape(bid)}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  // Toolbar
+  const exec = (cmd, val = null) => {
+    docBody.focus();
+    document.execCommand(cmd, false, val);
+    docChanged();
+  };
+  $("#doc-bar").addEventListener("mousedown", (e) => {
+    if (e.target.closest("button")) e.preventDefault(); // keep the text selection
+  });
+  $("#doc-bar").addEventListener("click", (e) => {
+    const cmd = e.target.closest("[data-cmd]")?.dataset.cmd;
+    if (cmd) exec(cmd);
+  });
+  let savedRange = null;
+  const keepRange = () => {
+    const sel = getSelection();
+    if (sel.rangeCount && docBody.contains(sel.anchorNode)) savedRange = sel.getRangeAt(0).cloneRange();
+  };
+  const restoreRange = () => {
+    docBody.focus();
+    if (savedRange) {
+      const sel = getSelection();
+      sel.removeAllRanges();
+      sel.addRange(savedRange);
+    }
+  };
+  $("#doc-block").addEventListener("mousedown", keepRange);
+  $("#doc-block").addEventListener("change", (e) => {
+    restoreRange();
+    exec("formatBlock", `<${e.target.value}>`);
+  });
+  function addLink() {
+    keepRange();
+    const url = prompt("Link address (https://…)");
+    if (!url) return;
+    restoreRange();
+    const href = /^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith("/") || url.startsWith("#") ? url : "https://" + url;
+    if (getSelection().isCollapsed) exec("insertHTML", `<a href="${esc(href)}">${esc(url)}</a>`);
+    else exec("createLink", href);
+  }
+  $("#doc-link").onclick = addLink;
+  docBody.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      addLink();
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      flushDoc();
+    }
+  });
+  docBody.addEventListener("keyup", updateBlockSelect);
+  docBody.addEventListener("mouseup", updateBlockSelect);
+  function topBlock(node) {
+    while (node && node.parentNode !== docBody) node = node.parentNode;
+    return node && node.nodeType === 1 ? node : null;
+  }
+  function updateBlockSelect() {
+    const sel = getSelection();
+    if (!sel.rangeCount || !docBody.contains(sel.anchorNode)) return;
+    keepRange();
+    const block = topBlock(sel.anchorNode);
+    if (!block) return;
+    const tag = block.tagName.toLowerCase();
+    if ([...$("#doc-block").options].some((o) => o.value === tag)) $("#doc-block").value = tag;
+    // Selected text is what "this" means in the next PM message.
+    const text = sel.toString().trim();
+    const bid = block.getAttribute("data-bid");
+    if (text && bid) {
+      pointer = { kind: "doc", id: bid, text: text.slice(0, 2000), label: `${tag} ${bid}: "${text.length > 50 ? text.slice(0, 49) + "…" : text}"` };
+      renderPointer();
+    }
+  }
+
+  // Images from the media pane: the picker, or drag a tile onto the page.
+  function imageHtml(a) {
+    return `<img src="${esc(a.url)}" alt="${esc(a.name)}">`;
+  }
+  $("#doc-image").addEventListener("mousedown", keepRange);
+  $("#doc-image").addEventListener("change", (e) => {
+    const a = S?.assets.find((x) => x.id === e.target.value);
+    e.target.value = "";
+    if (!a) return;
+    restoreRange();
+    exec("insertHTML", imageHtml(a));
+  });
+  listeners.push((state) => {
+    const imgs = state.assets.filter((a) => a.type === "image");
+    $("#doc-image").innerHTML =
+      `<option value="">🖼 Image…</option>` + (imgs.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("") || `<option value="" disabled>No images in the media pane yet</option>`);
+  });
+  docBody.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer.types.includes("application/x-anvil-asset")) return;
+    e.preventDefault();
+    docBody.classList.add("drop");
+  });
+  docBody.addEventListener("dragleave", () => docBody.classList.remove("drop"));
+  docBody.addEventListener("drop", (e) => {
+    docBody.classList.remove("drop");
+    const id = e.dataTransfer.getData("application/x-anvil-asset");
+    if (!id) return;
+    e.preventDefault();
+    const a = S?.assets.find((x) => x.id === id);
+    if (!a) return;
+    if (a.type !== "image") return toast("Only images can go in the document.");
+    const range = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+    if (range) {
+      const sel = getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    exec("insertHTML", imageHtml(a));
+  });
+  // Dropped files from the computer go to the media pane, not inline as data.
+  docBody.addEventListener("drop", (e) => {
+    if (e.dataTransfer.files?.length && !e.defaultPrevented) {
+      e.preventDefault();
+      toast("Drop files on the media pane to upload them, then drag them onto the page.");
+    }
+  });
+
+  // ---------- import a project ----------
+  $("#import-project").onclick = async () => {
+    const where = prompt("Folder on this computer (like ~/projects/my-game) or a git address (https://… or git@…)");
+    if (!where?.trim()) return;
+    const w = where.trim();
+    const input = /^(https:\/\/|git@)/i.test(w) ? { git_url: w } : { path: w };
+    toast("Importing…", true);
+    const j = await act("project_import", input);
+    if (j.ok) toast(j.result.split("\n").slice(0, 3).join(" "), true);
+  };
+
+  // ---------- tabs ----------
+  function showCenter(tab) {
+    $$("#center > .pane").forEach((p) => p.classList.add("hidden"));
+    const paneId =
+      tab === "mode-placeholder" ? "mode-placeholder" : tab === "preview" && S?.mode === "3d" ? "tab-viewport" : tab === "preview" && S?.mode === "doc" ? "tab-doc" : tab === "preview" && S?.mode === "image" ? "tab-image" : "tab-" + tab;
+    $("#" + paneId).classList.remove("hidden");
+    if (paneId === "tab-viewport") window.dispatchEvent(new Event("resize"));
+    $$("#center > .tabs > button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+    if (tab === "code") loadCode();
+    if (tab === "flow") renderFlow();
+  }
+  $$(".tabs").forEach((bar) =>
+    bar.addEventListener("click", (e) => {
+      const tab = e.target.dataset.tab;
+      if (!tab) return;
+      if (bar.dataset.group === "center") return showCenter(tab);
+      $$("#left > .pane").forEach((p) => p.classList.add("hidden"));
+      $(`#tab-${tab}`).classList.remove("hidden");
+      $$("#left .tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+    }),
+  );
+  $("#devices").addEventListener("click", (e) => {
+    if (!e.target.dataset.w) return;
+    frame.style.width = e.target.dataset.w;
+    $$("#devices button").forEach((b) => b.classList.toggle("on", b === e.target));
+  });
+  $("#outline").addEventListener("click", (e) => {
+    const row = e.target.closest(".row[data-id]");
+    if (!row) return;
+    act("web_select", { id: row.dataset.id });
+    pointer = { id: row.dataset.id, label: row.textContent.trim() };
+    renderPointer();
+    toFrame({ type: "select", id: row.dataset.id, scroll: true });
+  });
+
+  // ---------- code ----------
+  async function loadCode() {
+    $("#code").value = await (await fetch("api/source")).text();
+  }
+  $("#code-reload").onclick = loadCode;
+  $("#code-apply").onclick = async () => {
+    const j = await act("web_replace_page", { html: $("#code").value });
+    if (j.ok) toast("Applied as one step.", true);
+  };
+
+  // ---------- commands ----------
+  fetch("api/actions")
+    .then((r) => r.json())
+    .then((list) => {
+      let group = "";
+      $("#commands").innerHTML = list
+        .map((a) => {
+          const head = a.group !== group ? `<div class="group">${(group = a.group)}</div>` : "";
+          const args = Object.keys(a.input_schema.properties || {}).join(", ");
+          return `${head}<div class="cmd"><code>${a.name}(${esc(args)})</code><div class="hint">${esc(a.description)}</div></div>`;
+        })
+        .join("");
+    });
+  fetch("api/models")
+    .then((r) => r.json())
+    .then((models) => {
+      $("#model").innerHTML = models.map((m) => `<option value="${m.id}">${m.label}</option>`).join("");
+      if (S) $("#model").value = S.pm.model;
+    });
+  fetch("api/chat")
+    .then((r) => r.json())
+    .then((j) => {
+      chat = j.display;
+      renderChat();
+    });
+
+  // ---------- 3D scene list ----------
+  function renderSceneList() {
+    if (!S?.scene) return;
+    $("#scene-list").innerHTML =
+      S.scene.objects
+        .map((o) => `<div class="row ${o.id === S.selected3d ? "sel" : ""}" data-id="${o.id}"><span class="sw" style="background:${esc(o.color)}"></span><span class="id">${o.id}</span>${esc(o.name)}</div>`)
+        .join("") || `<p class="hint">Empty scene. Add a shape from the bar above the viewport, or ask the PM to gray-box something.</p>`;
+    const o = S.scene.objects.find((x) => x.id === S.selected3d);
+    const line = o && (S.sceneText.split("\n").find((l) => l.startsWith(`[${o.id}]`)) || o.id);
+    $("#selbar3d").textContent = o ? `Selected: ${line}` : "Click an object to point at it. Drag a .glb from the media pane to drop it in.";
+  }
+  $("#scene-list").addEventListener("click", (e) => {
+    const row = e.target.closest(".row[data-id]");
+    if (!row) return;
+    act("scene_select", { id: row.dataset.id });
+    const o = S.scene.objects.find((x) => x.id === row.dataset.id);
+    setPointer({ kind: "3d", id: row.dataset.id, label: o ? `${o.id} "${o.name}"` : row.dataset.id });
+  });
+  $("#shape-bar").addEventListener("click", (e) => {
+    const kind = e.target.dataset.shape;
+    if (!kind) return;
+    // Spread new shapes out on a grid so they don't stack, resting on the ground.
+    const n = S.scene.objects.length;
+    const halfH = { plane: 0, torus: 0.15, capsule: 0.8 }[kind] ?? 0.5;
+    act("scene_add", { kind, position: [((n % 5) - 2) * 1.5, halfH, -Math.floor(n / 5) * 1.5] });
+  });
+  $("#obj-dup").onclick = () => S.selected3d && act("scene_duplicate", { id: S.selected3d });
+  $("#obj-del").onclick = () => S.selected3d && act("scene_remove", { id: S.selected3d });
+
+  // The 3D viewport (a separate module) hooks in through this.
+  function setPointer(p) {
+    pointer = p;
+    renderPointer();
+  }
+  window.AnvilStudio = { act, toast, setPointer, getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
+
+  // Backend on the backend machine: show whether it's reachable.
+  fetch("api/info")
+    .then((r) => r.json())
+    .then((info) => {
+      applyPmMode(info.pm);
+      if (!info.auth) $("#logout-form").classList.add("hidden");
+      if (!info.backend) return;
+      const pill = $("#backend");
+      pill.classList.remove("hidden");
+      const check = async () => {
+        if (document.hidden) return;
+        const r = await fetch("api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "backend_status", input: {} }) });
+        const j = await r.json();
+        pill.classList.toggle("live", j.ok);
+        pill.title = j.ok ? "Blender backend is up" : j.error;
+      };
+      check();
+      setInterval(check, 60000);
+    });
+
+  // ---------- media pane ----------
+  let playing = null;
+  const ICON = { image: "🖼", video: "🎬", audio: "🎵", model: "🧊", other: "📄" };
+  function renderAssets() {
+    $("#assets").innerHTML =
+      S.assets
+        .map(
+          (a) =>
+            `<div class="asset ${a.id === playing ? "on" : ""}" draggable="true" data-id="${a.id}" title="${esc(a.name)} (${a.id})">
+              <div class="thumb" style="${a.type === "image" ? `background-image:url('${esc(a.url)}')` : ""}">${a.type === "image" ? "" : ICON[a.type] || "📄"}</div>
+              <div class="name">${esc(a.name)}</div>${a.type === "image" ? `<button class="act" data-editimg="${a.id}">Edit</button>` : ""}${a.type === "model" ? (/\.(glb|gltf)$/i.test(a.url) ? `<button class="act" data-add3d="${a.id}">Add to scene</button>` : `<button class="act" data-convert="${a.id}">Convert to glb</button>`) : ""}<button class="x" data-del="${a.id}" title="Remove">✕</button></div>`,
+        )
+        .join("") || `<span class="hint">No assets yet. Upload images, video or audio, or add a link.</span>`;
+  }
+  $("#assets").addEventListener("dragstart", (e) => {
+    const tile = e.target.closest(".asset");
+    if (!tile) return;
+    e.dataTransfer.setData("application/x-anvil-asset", tile.dataset.id);
+    e.dataTransfer.effectAllowed = "copy";
+  });
+  $("#assets").addEventListener("click", (e) => {
+    if (e.target.dataset.del) return act("asset_remove", { id: e.target.dataset.del });
+    if (e.target.dataset.editimg) return act("image_open", { source: e.target.dataset.editimg });
+    if (e.target.dataset.add3d) return act("set_mode", { mode: "3d" }).then(() => act("scene_add_model", { asset_id: e.target.dataset.add3d }));
+    if (e.target.dataset.convert) {
+      toast("Converting on the backend machine…", true);
+      return act("blender_convert", { asset_id: e.target.dataset.convert }).then((j) => j.ok && toast("Converted. The .glb is in the media pane.", true));
+    }
+    const tile = e.target.closest(".asset");
+    if (!tile) return;
+    const a = S.assets.find((x) => x.id === tile.dataset.id);
+    playing = a.id;
+    const p = $("#player");
+    const pop = `<button class="icon pop" data-pop="${esc(a.id)}" title="Pop out: zoom, speed, full screen">⤢</button>`;
+    if (a.type === "image") p.innerHTML = `<img src="${esc(a.url)}" alt="" data-pop="${esc(a.id)}" title="Click to open">${pop}`;
+    else if (a.type === "video") p.innerHTML = `<video src="${esc(a.url)}" controls autoplay></video>${pop}`;
+    else if (a.type === "audio") p.innerHTML = `<audio src="${esc(a.url)}" controls autoplay></audio>${pop}`;
+    else if (a.type === "model" && /\.(glb|gltf)(\?|$)/i.test(a.url) && window.AnvilModelPreview) {
+      p.innerHTML = `<div class="mp-host"></div><div class="mp-info hint">${esc(a.name)} · loading…</div><button class="icon pop" data-full title="Full screen">⤢</button>`;
+      window.AnvilModelPreview.show(p.querySelector(".mp-host"), a.url)
+        .then((info) => info && (p.querySelector(".mp-info").textContent = `${a.name} · ${info} · drag to turn, wheel to zoom`))
+        .catch((err) => p.querySelector(".mp-info") && (p.querySelector(".mp-info").textContent = `${a.name}: couldn't load (${err.message})`));
+    } else if (a.type === "model") p.innerHTML = `<span class="hint">${esc(a.name)}<br>Convert it to .glb to preview it here.</span>`;
+    else p.innerHTML = `<span class="hint">${esc(a.name)}<br>No viewer for this kind yet.</span>`;
+    renderAssets();
+  });
+  $("#player").addEventListener("click", (e) => {
+    if (e.target.closest("[data-full]")) return $("#player").requestFullscreen?.();
+    const id = e.target.closest("[data-pop]")?.dataset.pop;
+    if (!id) return;
+    $("#player").querySelector("video, audio")?.pause();
+    const list = S.assets.filter((x) => ["image", "video", "audio"].includes(x.type)).map((x) => ({ url: x.url, type: x.type, name: x.name, asset: x.id }));
+    const a = S.assets.find((x) => x.id === id);
+    if (a) window.AnvilViewer?.open(list, Math.max(0, list.findIndex((m) => m.asset === id)), { onAdd: addToMediaPane });
+  });
+  async function uploadFiles(files) {
+    for (const f of files) {
+      const r = await fetch(`api/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
+      const j = await r.json();
+      if (!j.ok) toast(j.error || "Upload failed");
+    }
+  }
+  $("#upload").onchange = (e) => uploadFiles(e.target.files);
+  const media = $("#media");
+  media.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    media.classList.add("dropping");
+  });
+  media.addEventListener("dragleave", () => media.classList.remove("dropping"));
+  media.addEventListener("drop", (e) => {
+    if (!e.dataTransfer.files.length) return;
+    e.preventDefault();
+    media.classList.remove("dropping");
+    uploadFiles(e.dataTransfer.files);
+  });
+  $("#add-url").onclick = () => {
+    const url = prompt("Address of an image, video or audio file (https://…)");
+    if (!url) return;
+    const ext = url.split("?")[0].split(".").pop().toLowerCase();
+    const type = ["png", "jpg", "jpeg", "gif", "webp", "svg"].includes(ext) ? "image" : ["mp4", "webm", "mov"].includes(ext) ? "video" : ["mp3", "wav", "ogg", "m4a"].includes(ext) ? "audio" : "other";
+    act("asset_add_url", { url, type });
+  };
+
+  // ---------- flow view ----------
+  let linkFrom = null;
+  function renderFlow() {
+    if (!S) return;
+    const host = $("#flow");
+    host.querySelectorAll(".box").forEach((b) => b.remove());
+    for (const b of S.flow.boxes) {
+      const el = document.createElement("div");
+      el.className = "box" + (linkFrom === b.id ? " linking" : "");
+      el.dataset.id = b.id;
+      el.style.left = b.x + "px";
+      el.style.top = b.y + "px";
+      el.innerHTML = `<div class="kind">${esc(b.kind)} · ${b.id}</div><div class="title">${esc(b.title)}</div><div class="notes">${esc(b.notes || "")}</div><span class="port" title="Draw an arrow from here"></span><button class="del" title="Delete">✕</button>`;
+      host.appendChild(el);
+    }
+    const pos = Object.fromEntries(S.flow.boxes.map((b) => [b.id, b]));
+    $("#flow-lines").innerHTML = S.flow.links
+      .filter((l) => pos[l.from] && pos[l.to])
+      .map((l) => {
+        const a = pos[l.from], b = pos[l.to];
+        const x1 = a.x + 180, y1 = a.y + 36, x2 = b.x, y2 = b.y + 36;
+        const dx = Math.max(40, Math.abs(x2 - x1) / 2);
+        return `<path d="M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}"/><circle cx="${x2}" cy="${y2}" r="4" fill="#ff7a1a"/>`;
+      })
+      .join("");
+  }
+  $("#flow-add").onclick = () => {
+    const title = prompt("What does this step do?");
+    if (title) act("flow_add_box", { title });
+  };
+  let drag = null;
+  $("#flow").addEventListener("mousedown", (e) => {
+    const box = e.target.closest(".box");
+    if (!box) return;
+    const id = box.dataset.id;
+    if (e.target.classList.contains("del")) return act("flow_remove_box", { id });
+    if (e.target.classList.contains("port")) {
+      linkFrom = linkFrom === id ? null : id;
+      return renderFlow();
+    }
+    if (linkFrom && linkFrom !== id) {
+      const from = linkFrom;
+      linkFrom = null;
+      return act("flow_connect", { from, to: id });
+    }
+    drag = { id, el: box, dx: e.clientX - box.offsetLeft, dy: e.clientY - box.offsetTop };
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!drag) return;
+    drag.el.style.left = Math.max(0, e.clientX - drag.dx) + "px";
+    drag.el.style.top = Math.max(0, e.clientY - drag.dy) + "px";
+  });
+  window.addEventListener("mouseup", () => {
+    if (!drag) return;
+    const { id, el } = drag;
+    drag = null;
+    act("flow_update_box", { id, x: el.offsetLeft, y: el.offsetTop });
+  });
+
+  renderPointer();
+  connect();
+})();

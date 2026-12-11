@@ -1,0 +1,14 @@
+{
+  "name": "anvil-studio-backend",
+  "version": "0.8.0",
+  "private": true,
+  "type": "module",
+  "description": "Anvil Studio backend agent. Runs on the machine with Blender; Studio sends it heavy jobs (format conversion, Blender Python) over your private network.",
+  "scripts": {
+    "start": "node agent.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

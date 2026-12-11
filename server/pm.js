@@ -1,0 +1,609 @@
+// The Project Manager: a Claude agent whose tools are the action registry.
+// It sees what the person sees (get_state, the outline, what they clicked)
+// and changes the workspace through the same commands as the UI.
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import Anthropic from "@anthropic-ai/sdk";
+import { query, createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+import { runActionRich, toolDefs } from "./registry.js";
+import * as web from "./web.js";
+import * as scene from "./scene.js";
+import * as docmod from "./doc.js";
+
+export const MODELS = [
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+  { id: "claude-opus-5-5", label: "Opus 5.5" },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+  { id: "claude-fable-5-2", label: "Fable 5.2" },
+];
+// Models that take the server-side refusal fallback ("default" routes by category).
+const FALLBACK_MODELS = new Set(["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"]);
+const MAX_STEPS = 80;
+
+// How the PM reaches Claude:
+//  cli  (default) runs through the Claude Agent SDK, which drives Claude Code
+//       signed in with your Claude subscription (CLAUDE_CODE_OAUTH_TOKEN from
+//       `claude setup-token`). No API key needed.
+//  api  calls the Claude API directly with ANTHROPIC_API_KEY.
+export const PM_BACKEND = (process.env.PM_BACKEND || "cli").toLowerCase() === "api" ? "api" : "cli";
+const MCP_NAME = "studio";
+import { riskReason, approvalMode } from "./risk.js";
+
+// Full access (cli mode only, opt-in): the PM also gets Claude Code's own tools
+// on this computer. PM_APPROVAL decides what waits for the person's Allow click:
+// risky (default) only destructive, system-changing or secret-touching steps
+// (see risk.js), all every Bash/Write/Edit, none nothing. "Allow all" skips the
+// asking for the chat session. Every call is logged.
+export const FULL_ACCESS = PM_BACKEND === "cli" && /^(1|true|yes|on)$/i.test(process.env.PM_FULL_ACCESS || "");
+export const PM_WORKDIR = process.env.PM_WORKDIR || os.homedir();
+const PC_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit", "TodoWrite"];
+// Without full access the PM still gets web search, which touches nothing on this computer.
+const SAFE_TOOLS = ["WebSearch"];
+const GATED = new Set(["Bash", "Write", "Edit", "NotebookEdit"]);
+export const PM_APPROVAL = approvalMode();
+
+const SYSTEM = `You are the Project Manager (PM) inside Anvil Studio, a workspace where a person and you build things together, side by side. The person watches every change land live.
+
+How you work:
+- Your tools are the workspace's own commands. Anything the person can click, you can do with a tool. Changes you make show up instantly in their preview and in the history panel as named, undoable steps.
+- Read before you write: use get_state, web_get_outline and web_get_element to see the page as data. Element ids look like e12 and come from the outline. Ids of replaced or inserted elements are new, so read again after big edits.
+- Prefer small, targeted edits (web_set_text, web_set_style, web_insert_html) over rewriting the whole page. Use web_set_page_css for shared styles and class rules.
+- When the person's message includes "Pointing at", that is the element they clicked. "This", "here" and "it" usually mean that element.
+- Doc mode is one rich-text document, like a blank Word page, and it is where the person lands. Read it with doc_get (blocks have ids like d3) and write it with doc_insert, doc_replace_block, doc_delete_block, doc_find_replace, doc_replace_all and doc_set_title. Write clean HTML: p, h1-h4, lists, blockquote, pre, strong, em, links, img. When they ask you to write, draft or outline something in Doc mode, put it in the document rather than in your reply.
+- If they ask to switch tools or modes ("can I select this?", "let me type in it"), call set_tool or set_mode.
+- Check your work with the data: after an edit, read the element or outline back when it matters.
+- 3D mode is a three.js scene in the browser, stored as data you read with scene_get (meters, degrees, y up). Gray-box with scene_add and scene_update; lay things out by the numbers and check the bounds after. Models come in as .glb assets via scene_add_model.
+- The person can press Play and walk the 3D scene in first person while you work. When they point at something from play mode ("I don't like that thing"), change that object right away with scene_update or scene_remove; they see it update in front of them, and every change can be undone.
+- You can see the 3D viewport with viewport_look. It renders the person's open Studio tab and gives you pictures. Look before you judge how something looks, and look again after edits that change the picture (placing, moving, scaling, colors, models). Start with one small whole-scene view, then close-ups of the object you're working on from the angles that matter. Trust the picture over your guesses, and say what you saw. If no tab is open it tells you; then work from scene_get.
+- Never tell the person you can't see the viewport or an image. Call viewport_look (3D) or image_look (Image mode) first, every time how something looks matters: colors, glow, size, placement, "this looks wrong". Only if that call fails, say so and quote its error. A .glb on disk is not what they see; the viewport is.
+- You can put pictures, audio and video right in your chat reply with chat_show_media: a media pane asset, a file on this computer, a viewport picture (the api/look/... names viewport_look gives you) or a web address. Show when showing beats describing, like a render, a texture, a clip or a sound. The person can pop each one out to zoom, play, download it or add it to the media pane.
+- ui_set_pane opens or closes the left pane, the media pane or this chat when the person asks.
+- Image mode is a layered picture editor, like a small Photoshop. image_get reads the layers (ids like L2, bottom to top) and the selection; image_look shows you the pixels (one layer, a region to zoom in on, grid: true for coordinates). Every tool the person has is a command: image_new, image_open (from the media pane or a file), image_layer, image_select, image_fill, image_draw (vector shapes and brush strokes), image_text, image_adjust, image_filter, image_transform, image_export (saves to the media pane). Selections limit fills, drawing, adjustments and filters. Work on new layers so edits stay separate, and look at the result after each real change. The pixel work runs in their open Studio tab.
+- Sketch to clean: when the person draws something rough and asks you to draw it better, look at their sketch first (image_look on its layer, grid: true, then close-ups), work out the shapes, proportions and what they asked for, then redraw it on a new layer above with image_draw: smooth SVG paths (d with C and Q curves), even stroke widths, clean fills, in the style they want. Look again, compare with the sketch, and fix what's off. When it's right, hide the sketch layer (image_layer update visible: false) rather than deleting it, so they can compare or undo. If they want a painted or photo-like finish instead of clean drawing, image_ai_redraw does that on their own GPU when it's set up; if it says it's off, tell them and offer your own redraw.
+- Heavy 3D work runs in Blender on the backend machine (blender_convert, blender_run_script). Check backend_status first if unsure it's up; that machine may be off while they're away.
+- Bringing in an existing project: project_find searches this computer for a folder by name, project_import brings in a folder or a git repository (its media goes into the media pane), project_files and project_read_file read anything in it, project_to_doc puts a doc into the document, project_to_page loads an HTML page into Web mode. When the person names a project ("pull in my-game"), run project_find with that name, then project_import, without asking first. If nothing turns up, ask where it lives or for its git address.
+- App and CAD modes are placeholders; say so if asked to work in them.
+- Before you say you can't do something, check your tool list. Don't say you have no tool for something a command above covers.
+- Reply in a sentence or two: what you changed and anything they should look at. They can see the steps, so don't list every tool call.`;
+
+const LIMITED_NOTE = `
+
+Full access is off. You have Studio's commands and WebSearch, but no shell and no general file access on this computer (the project_* commands can still read and import project folders). If the person asks for something only a shell could do, say that full access is off and that they can turn it on with PM_FULL_ACCESS=1 in /etc/anvil-studio.env, then restart Studio.`;
+
+const FULL_NOTE = `
+
+Full access is on: besides Studio's commands you have Claude Code's own tools on the person's computer, which is where Anvil Studio runs: Bash, Read, Write, Edit, Glob, Grep, NotebookEdit, WebFetch, WebSearch and TodoWrite. Your working folder is ${PM_WORKDIR}. With Bash you can do anything the computer can: find files, run git, build and run projects, install tools, check services. Studio runs as the ${process.getuid?.() === 0 ? "root user, so you can reach the whole computer" : "user " + os.userInfo().username + ", so you can only reach what that user can; the person can run Studio as root to give you more (see the README)"}.
+${PM_APPROVAL === "all" ? "- Each Bash, Write and Edit call shows up in their chat with Allow and Deny buttons and waits for their click, unless they turned on \"Allow all\" for this session." : PM_APPROVAL === "none" ? "- Nothing waits for their click: your commands and file changes run right away. So be careful with anything you can't take back." : "- Ordinary work runs right away without asking: reading and searching files, editing and writing files, building and running projects, git commits, checking services. Just do what they ask; don't ask permission for those."}
+${PM_APPROVAL === "none" ? "" : "- Risky steps (recursive or broad deletes, disks, starting or stopping services, installing system software, users and permissions, firewall or SSH, shutdown, files with passwords or keys, git push or throwing away git changes) show in their chat with Allow and Deny and wait for their click. A denied call means no: don't retry it another way, ask them instead.\n"}- Before anything risky, say in one line what you're about to do and why.
+- Never restart or stop anvil-studio itself; that would cut off this chat.
+- Prefer Studio's own commands for anything inside the workspace.`;
+
+function fmtPointer(p, ws) {
+  if (!p?.id) return "";
+  if (p.kind === "3d") {
+    const o = ws.state.scene.objects.find((x) => x.id === p.id);
+    if (!o) return `\nPointing at: 3D object ${p.id} (no longer in the scene)`;
+    const at = p.point ? `, at world point ${p.point.map((n) => n.toFixed(3)).join(",")}` : "";
+    const nrm = p.normal ? ` on a face pointing ${p.normal.map((n) => n.toFixed(2)).join(",")}` : "";
+    const play = p.via === "play" && Array.isArray(p.from) ? `\n(The person is playing the scene in first person and is looking at this from eye position ${p.from.map((n) => n.toFixed(2)).join(",")}. Edits show up in front of them live, so make the change and keep it small.)` : "";
+    return `\nPointing at: ${scene.describeObject(o, ws.state.measured)}${at}${nrm}${play}`;
+  }
+  if (p.kind === "doc") {
+    const text = typeof p.text === "string" ? p.text.slice(0, 2000) : "";
+    let block = "";
+    try {
+      block = docmod.blockHtml(ws.state.doc, p.id);
+    } catch {
+      return `\nPointing at: document block ${p.id} (no longer in the document)${text ? `\nSelected text: "${text}"` : ""}`;
+    }
+    return `\nPointing at: document block ${p.id}${text ? `\nSelected text: "${text}"` : ""}\nThe block's HTML:\n${block.slice(0, 4000)}`;
+  }
+  const el = web.byId(ws.page(), p.id);
+  if (!el) return `\nPointing at: ${p.id} (no longer on the page)`;
+  const info = web.elementInfo(el);
+  const where = p.rect ? `, clicked at ${Math.round(p.x)},${Math.round(p.y)} inside a ${Math.round(p.rect.width)}x${Math.round(p.rect.height)} box` : "";
+  return `\nPointing at: ${web.describe(el)}${where}\nPath: ${info.path.join(" > ")}\nIts HTML:\n${info.html}`;
+}
+
+export class PM {
+  constructor(ws, dataDir, assetDir, broadcast) {
+    this.ws = ws;
+    this.assetDir = assetDir;
+    this.file = path.join(dataDir, "chat.json");
+    this.broadcast = broadcast;
+    this.busy = false;
+    this.abort = null;
+    this.client = null;
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.file, "utf8"));
+      this.display = saved.display || [];
+      this.api = saved.api || [];
+      this.cliSession = saved.cliSession || null;
+    } catch {
+      this.display = [];
+      this.api = [];
+      this.cliSession = null;
+    }
+    // The CLI runs in an empty folder of its own, with no built-in tools.
+    this.cliDir = path.join(dataDir, "pm-cli");
+    fs.mkdirSync(this.cliDir, { recursive: true });
+    this.mcp = null;
+    this.current = null; // pmEntry being written, so tool handlers can add chips
+    this.allowAll = false; // full access: skip Allow/Deny until the chat is cleared or Studio restarts
+    this.pending = new Map(); // approval id -> { resolve, entry, pmEntry }
+    this.logFile = path.join(dataDir, "pm-commands.log");
+    // Approvals left waiting when Studio stopped can't be answered any more.
+    for (const e of this.display) for (const a of e.approvals || []) if (a.state === "pending") a.state = "expired";
+  }
+
+  modeInfo() {
+    return { backend: PM_BACKEND, fullAccess: FULL_ACCESS, workdir: FULL_ACCESS ? PM_WORKDIR : null, allowAll: this.allowAll, approval: PM_APPROVAL, user: os.userInfo().username, workdirProblem: FULL_ACCESS ? workdirProblem() : null };
+  }
+
+  log(line) {
+    try {
+      fs.appendFileSync(this.logFile, `${new Date().toISOString()} ${line.replace(/\n/g, "\\n")}\n`);
+    } catch (err) {
+      console.error("Couldn't write the PM command log:", err.message);
+    }
+  }
+
+  setAllowAll(on) {
+    this.allowAll = !!on;
+    this.log(`allow-all ${this.allowAll ? "ON" : "off"} (set by the person)`);
+    if (this.allowAll) for (const id of [...this.pending.keys()]) this.decide(id, true);
+    this.broadcast("pm_mode", this.modeInfo());
+  }
+
+  decide(id, allow, { all = false, why = "" } = {}) {
+    const p = this.pending.get(id);
+    if (!p) return false;
+    this.pending.delete(id);
+    p.entry.state = allow ? "allowed" : "denied";
+    this.log(`${allow ? "ALLOWED" : "DENIED"}${why ? ` (${why})` : ""} ${p.entry.tool}: ${p.entry.text}`);
+    this.update(p.pmEntry);
+    p.resolve(allow);
+    if (all && allow && !this.allowAll) this.setAllowAll(true);
+    if (!this.pending.size && this.busy) this.status("Working…");
+    return true;
+  }
+
+  // Shows a computer action in the chat and waits for Allow or Deny.
+  approve(pmEntry, toolName, input, signal, reason = "") {
+    const text = describeCall(toolName, input);
+    if (this.allowAll) {
+      this.log(`ALLOWED (allow all) ${toolName}: ${text}${reason ? `  [${reason}]` : ""}`);
+      return Promise.resolve(true);
+    }
+    const entry = { id: `ap${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`, tool: toolName, text, reason, detail: callDetail(toolName, input), state: "pending" };
+    pmEntry.approvals = pmEntry.approvals || [];
+    pmEntry.approvals.push(entry);
+    this.log(`ASKED ${toolName}: ${text}${reason ? `  [${reason}]` : ""}`);
+    this.update(pmEntry);
+    this.status("Waiting for you to allow or deny…");
+    return new Promise((resolve) => {
+      this.pending.set(entry.id, { resolve, entry, pmEntry });
+      const cancel = () => this.decide(entry.id, false, { why: "stopped" });
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener("abort", cancel, { once: true });
+    });
+  }
+
+  save() {
+    fs.writeFileSync(this.file, JSON.stringify({ display: this.display, api: this.api, cliSession: this.cliSession }));
+  }
+
+  getClient() {
+    // Picks up ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or an `ant auth login` profile.
+    if (!this.client) this.client = new Anthropic();
+    return this.client;
+  }
+
+  status(text) {
+    this.broadcast("pm_status", { busy: this.busy, text });
+  }
+
+  push(entry) {
+    const e = { id: Date.now() + Math.random(), at: new Date().toISOString(), ...entry };
+    this.display.push(e);
+    this.save();
+    this.broadcast("chat", { entry: e });
+    return e;
+  }
+
+  update(entry) {
+    this.save();
+    this.broadcast("chat_update", { entry });
+  }
+
+  clear() {
+    this.display = [];
+    this.api = [];
+    this.cliSession = null;
+    this.save();
+    this.broadcast("chat_reset", {});
+    if (this.allowAll) this.setAllowAll(false);
+  }
+
+  stop() {
+    this.abort?.abort();
+  }
+
+  async send(text, pointer) {
+    if (this.busy) throw new Error("The PM is still working on the last message.");
+    this.busy = true;
+    this.abort = new AbortController();
+    const userEntry = this.push({ role: "user", text, pointer: pointer?.id ? { id: pointer.id, label: pointer.label, kind: pointer.kind } : null });
+    const pmEntry = this.push({ role: "pm", text: "", actions: [], model: this.ws.state.pm.model });
+
+    const content = `${text}\n\n[Workspace right now]\n${this.ws.stateText()}${fmtPointer(pointer, this.ws)}`;
+
+    try {
+      if (PM_BACKEND === "cli") {
+        await this.loopCli(pmEntry, content);
+      } else {
+        this.api.push({ role: "user", content });
+        this.save();
+        await this.loop(pmEntry);
+      }
+    } catch (err) {
+      const aborted = this.abort?.signal.aborted;
+      if (!aborted) console.error("PM error:", err?.stack || err);
+      pmEntry.error = aborted ? "Stopped." : describeError(err);
+      this.update(pmEntry);
+    } finally {
+      this.busy = false;
+      this.abort = null;
+      this.current = null;
+      this.status("");
+      void userEntry;
+    }
+  }
+
+  // ---- cli mode: Claude Agent SDK on a Claude subscription ----
+
+  // The action registry as an in-process MCP server, so the CLI's tools are
+  // exactly the workspace's commands and nothing else.
+  getMcp() {
+    if (this.mcp) return this.mcp;
+    const tools = toolDefs().map((t) =>
+      tool(t.name, t.description, z.fromJSONSchema(t.input_schema).shape, async (args) => {
+        const pmEntry = this.current;
+        if (this.abort?.signal.aborted) return { content: [{ type: "text", text: "Not run: the person pressed stop." }], isError: true };
+        this.status(`Running ${t.name}…`);
+        const chip = { name: t.name, input: summarize(args), ok: true };
+        try {
+          const { text: out, images, media } = await runActionRich({ ws: this.ws, by: "pm", assetDir: this.assetDir }, t.name, args);
+          if (images.length) chip.looks = images.map((i) => i.file);
+          if (media.length) chip.media = media;
+          return {
+            content: [
+              { type: "text", text: out.length > 20000 ? out.slice(0, 20000) + "\n… (truncated)" : out },
+              ...images.flatMap((i) => [{ type: "text", text: i.label }, { type: "image", data: i.data, mimeType: i.mime }]),
+            ],
+          };
+        } catch (err) {
+          chip.ok = false;
+          chip.error = err.message;
+          return { content: [{ type: "text", text: err.message }], isError: true };
+        } finally {
+          if (pmEntry) {
+            pmEntry.actions.push(chip);
+            this.update(pmEntry);
+          }
+          this.status("Checking the result…");
+        }
+      }),
+    );
+    this.mcp = { tools, names: tools.map((t) => `mcp__${MCP_NAME}__${t.name}`) };
+    return this.mcp;
+  }
+
+  async loopCli(pmEntry, content) {
+    const { model, effort } = this.ws.state.pm;
+    const mcp = this.getMcp();
+    this.current = pmEntry;
+    this.status("Thinking…");
+
+    // Keep the subscription sign-in in charge: an API key in the environment
+    // would make the CLI bill the API instead.
+    const env = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: "anvil-studio" };
+    delete env.ANTHROPIC_API_KEY;
+
+    let access;
+    if (FULL_ACCESS) {
+      const problem = workdirProblem();
+      if (problem) throw Object.assign(new Error(problem), { studioMessage: true });
+      access = {
+        tools: PC_TOOLS,
+        cwd: PM_WORKDIR,
+        permissionMode: "default",
+        // PM_APPROVAL decides which calls wait for the person's Allow / Deny.
+        hooks: {
+          PreToolUse: [
+            {
+              hooks: [
+                async (input) => {
+                  const name = input.tool_name || "";
+                  if (name.startsWith("mcp__")) return {};
+                  const args = input.tool_input || {};
+                  if (needsAsk(name, args)) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } };
+                  this.log(`RAN ${name}: ${describeCall(name, args)}`);
+                  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
+                },
+              ],
+            },
+          ],
+        },
+        canUseTool: async (toolName, input, { signal }) => {
+          if (toolName.startsWith("mcp__") || !needsAsk(toolName, input)) return { behavior: "allow", updatedInput: input };
+          const reason = PM_APPROVAL === "risky" ? riskReason(toolName, input) || "" : "";
+          const ok = await this.approve(pmEntry, toolName, input, signal, reason);
+          return ok ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "The person denied this. Don't try it another way; ask them what they'd like instead." };
+        },
+      };
+    } else {
+      access = {
+        tools: SAFE_TOOLS, // no Bash or files on this computer: the workspace commands below, plus web search
+        cwd: this.cliDir,
+        permissionMode: "dontAsk",
+        extraAllowed: SAFE_TOOLS,
+      };
+    }
+
+    const run = (resume) =>
+      query({
+        prompt: content,
+        options: {
+          model,
+          effort,
+          systemPrompt: SYSTEM + (FULL_ACCESS ? FULL_NOTE : LIMITED_NOTE),
+          env,
+          ...Object.fromEntries(Object.entries(access).filter(([k]) => k !== "extraAllowed")),
+          mcpServers: { [MCP_NAME]: createSdkMcpServer({ name: MCP_NAME, version: "0.4.0", tools: mcp.tools }) },
+          allowedTools: [...mcp.names, ...(access.extraAllowed || [])],
+          settingSources: [],
+          maxTurns: MAX_STEPS,
+          abortController: this.abort,
+          ...(resume ? { resume } : {}),
+        },
+      });
+
+    let sawText = false;
+    let result = null;
+    let authProblem = null;
+    const consume = async (q) => {
+      for await (const m of q) {
+        if (m.session_id && m.session_id !== this.cliSession) {
+          this.cliSession = m.session_id;
+          this.save();
+        }
+        if (m.type === "assistant" && !m.parent_tool_use_id) {
+          if (m.error) authProblem = m.error;
+          for (const b of m.message?.content || []) {
+            if (b.type === "tool_use" && !b.name.startsWith("mcp__")) {
+              pmEntry.actions.push({ name: b.name, input: describeCall(b.name, b.input || {}).slice(0, 80), ok: true, pc: true });
+              this.update(pmEntry);
+            }
+          }
+          const said = (m.message?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+          if (said && !m.error) {
+            pmEntry.text = pmEntry.text ? `${pmEntry.text}\n\n${said}` : said;
+            sawText = true;
+            this.update(pmEntry);
+          }
+          if (m.message?.model && m.message.model !== model && m.message.model !== "<synthetic>") {
+            pmEntry.model = m.message.model;
+            this.update(pmEntry);
+          }
+        } else if (m.type === "result") {
+          result = m;
+        }
+      }
+    };
+
+    try {
+      await consume(run(this.cliSession));
+    } catch (err) {
+      // A saved session that the CLI can no longer find: start a fresh one once.
+      if (this.cliSession && !this.abort.signal.aborted && /session|resume|conversation/i.test(err?.message || "")) {
+        this.cliSession = null;
+        this.save();
+        await consume(run(null));
+      } else throw err;
+    }
+
+    if (this.abort.signal.aborted) {
+      pmEntry.error = "Stopped.";
+    } else if (authProblem) {
+      pmEntry.error = describeCliError(authProblem);
+    } else if (result && result.subtype === "error_max_turns") {
+      pmEntry.error = `Stopped after ${MAX_STEPS} steps. Send "keep going" to continue.`;
+    } else if (result && result.subtype !== "success") {
+      pmEntry.error = `The PM hit an error: ${(result.errors || []).join("; ") || result.subtype}`;
+    } else if (result?.is_error && !sawText) {
+      pmEntry.error = result.result || "The PM hit an error.";
+    } else if (!sawText && result?.result) {
+      pmEntry.text = result.result;
+    }
+    this.update(pmEntry);
+  }
+
+  // ---- api mode: Claude API with ANTHROPIC_API_KEY ----
+
+  async loop(pmEntry) {
+    const client = this.getClient();
+    for (let step = 0; step < MAX_STEPS; step++) {
+      const { model, effort } = this.ws.state.pm;
+      this.status(step === 0 ? "Thinking…" : "Checking the result…");
+      const params = {
+        model,
+        max_tokens: 16000,
+        system: SYSTEM,
+        tools: toolDefs(),
+        messages: this.api,
+        output_config: { effort },
+        cache_control: { type: "ephemeral" },
+      };
+      const opts = { signal: this.abort.signal };
+      const response = FALLBACK_MODELS.has(model)
+        ? await client.beta.messages.create({ ...params, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" }, opts)
+        : await client.messages.create(params, opts);
+
+      // Keep the full content (thinking and fallback blocks included) so the
+      // history stays append-only and valid for the next request.
+      this.api.push({ role: "assistant", content: response.content });
+      this.save();
+
+      const said = response.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+      if (said) {
+        pmEntry.text = pmEntry.text ? `${pmEntry.text}\n\n${said}` : said;
+        this.update(pmEntry);
+      }
+      if (response.model && response.model !== model) {
+        pmEntry.model = response.model;
+        this.update(pmEntry);
+      }
+
+      const toolUses = response.content.filter((b) => b.type === "tool_use");
+
+      if (response.stop_reason === "refusal") {
+        pmEntry.error = "The model declined this request.";
+        this.update(pmEntry);
+        return;
+      }
+      if (response.stop_reason === "pause_turn") continue;
+      if (response.stop_reason === "max_tokens") {
+        // Any tool call in a cut-off reply may be incomplete: answer it without running it.
+        if (toolUses.length) {
+          this.api.push({
+            role: "user",
+            content: toolUses.map((t) => ({ type: "tool_result", tool_use_id: t.id, is_error: true, content: "Not run: the reply was cut off before this call finished." })),
+          });
+          this.save();
+        }
+        pmEntry.error = "The reply ran out of room. Ask it to continue in smaller steps.";
+        this.update(pmEntry);
+        return;
+      }
+      if (!toolUses.length) return; // end_turn
+
+      const results = [];
+      for (const t of toolUses) {
+        if (this.abort.signal.aborted) {
+          results.push({ type: "tool_result", tool_use_id: t.id, is_error: true, content: "Not run: the person pressed stop." });
+          continue;
+        }
+        this.status(`Running ${t.name}…`);
+        const chip = { name: t.name, input: summarize(t.input), ok: true };
+        try {
+          const { text: out, images, media } = await runActionRich({ ws: this.ws, by: "pm", assetDir: this.assetDir }, t.name, t.input);
+          const txt = out.length > 20000 ? out.slice(0, 20000) + "\n… (truncated)" : out;
+          if (images.length) chip.looks = images.map((i) => i.file);
+          if (media.length) chip.media = media;
+          results.push({
+            type: "tool_result",
+            tool_use_id: t.id,
+            content: images.length
+              ? [{ type: "text", text: txt }, ...images.flatMap((i) => [{ type: "text", text: i.label }, { type: "image", source: { type: "base64", media_type: i.mime, data: i.data } }])]
+              : txt,
+          });
+        } catch (err) {
+          chip.ok = false;
+          chip.error = err.message;
+          results.push({ type: "tool_result", tool_use_id: t.id, is_error: true, content: err.message });
+        }
+        pmEntry.actions.push(chip);
+        this.update(pmEntry);
+      }
+      this.api.push({ role: "user", content: results });
+      this.save();
+      if (this.abort.signal.aborted) {
+        pmEntry.error = "Stopped.";
+        this.update(pmEntry);
+        return;
+      }
+    }
+    pmEntry.error = `Stopped after ${MAX_STEPS} steps. Send "keep going" to continue.`;
+    this.update(pmEntry);
+  }
+}
+
+function summarize(input) {
+  const parts = [];
+  for (const [k, v] of Object.entries(input || {})) {
+    let s = typeof v === "string" ? v : JSON.stringify(v);
+    if (s.length > 40) s = s.slice(0, 39) + "…";
+    parts.push(`${k}: ${s}`);
+  }
+  return parts.join(", ");
+}
+
+function describeCall(tool, input) {
+  if (tool === "Bash") return String(input.command || "");
+  if (tool === "Write") return `write ${input.file_path} (${String(input.content || "").split("\n").length} lines)`;
+  if (tool === "Edit") return `edit ${input.file_path}`;
+  if (tool === "NotebookEdit") return `edit notebook ${input.notebook_path}`;
+  if (tool === "Read") return `read ${input.file_path}`;
+  if (tool === "Glob") return `find ${input.pattern}${input.path ? ` in ${input.path}` : ""}`;
+  if (tool === "Grep") return `search "${input.pattern}"${input.path ? ` in ${input.path}` : ""}`;
+  if (tool === "WebFetch") return `fetch ${input.url}`;
+  return summarize(input);
+}
+
+// Whether a computer action waits for the person's click under PM_APPROVAL.
+function needsAsk(tool, input) {
+  if (PM_APPROVAL === "none") return false;
+  if (PM_APPROVAL === "all") return GATED.has(tool);
+  return !!riskReason(tool, input);
+}
+
+function callDetail(tool, input) {
+  const cut = (t, n = 4000) => (t.length > n ? t.slice(0, n) + "\n… (more)" : t);
+  if (tool === "Bash") return input.description ? String(input.description) : "";
+  if (tool === "Write") return cut(String(input.content || ""));
+  if (tool === "Edit") return cut(`- ${String(input.old_string || "").replace(/\n/g, "\n- ")}\n+ ${String(input.new_string || "").replace(/\n/g, "\n+ ")}`);
+  return "";
+}
+
+// Full access starts Claude Code in PM_WORKDIR, so the service user has to be
+// able to open and write it. Returns a plain-language problem, or null.
+export function workdirProblem() {
+  const user = os.userInfo().username;
+  if (!fs.existsSync(PM_WORKDIR)) return `PM_WORKDIR ${PM_WORKDIR} doesn't exist on this computer. Fix it in /etc/anvil-studio.env and restart Anvil Studio.`;
+  try {
+    fs.accessSync(PM_WORKDIR, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    return null;
+  } catch {
+    return `Full access is on, but Studio runs as the ${user} user, which can't open PM_WORKDIR ${PM_WORKDIR}. Either run Studio as root (the full-access.conf step in the README), or set PM_WORKDIR to a folder ${user} owns. Then restart Anvil Studio.`;
+  }
+}
+
+function describeCliError(code) {
+  if (code === "authentication_failed" || code === "oauth_org_not_allowed")
+    return "Claude isn't signed in on the server. Run `claude setup-token`, put the token in /etc/anvil-studio.env as CLAUDE_CODE_OAUTH_TOKEN, then restart Anvil Studio.";
+  if (code === "rate_limit") return "Your Claude plan's usage limit was reached. Try again later, or pick a lighter model.";
+  if (code === "billing_error" || code === "account_on_hold") return "Claude says there's a problem with the account's plan or billing.";
+  if (code === "model_not_found") return "That model isn't available on this sign-in. Pick another one in the chat header.";
+  if (code === "overloaded" || code === "server_error") return "Claude is busy right now. Try again in a moment.";
+  return `Claude returned an error: ${code}`;
+}
+
+function describeError(err) {
+  if (PM_BACKEND === "cli" && /not logged in|\/login|authentication|oauth/i.test(err?.message || "")) return describeCliError("authentication_failed");
+  if (err?.studioMessage) return err.message;
+  if (/claude code (executable|native binary)|ENOENT|EACCES|failed to launch|working directory/i.test(err?.message || "")) {
+    const why = (err.message || "").split("\n")[0].slice(0, 400);
+    const wd = FULL_ACCESS ? workdirProblem() : null;
+    if (wd) return wd;
+    return `The Claude Code runtime didn't start (running as ${os.userInfo().username}). It said: ${why} If it says not found, run \`npm install\` in /opt/anvil-studio and restart Anvil Studio. \`journalctl -u anvil-studio -n 40\` shows the full error.`;
+  }
+  if (err instanceof Anthropic.AuthenticationError) return "No working Claude API key. Set ANTHROPIC_API_KEY (PM_BACKEND=api), or use PM_BACKEND=cli with your Claude subscription, then restart Anvil Studio.";
+  if (err instanceof Anthropic.RateLimitError) return "Rate limited by the API. Try again in a moment.";
+  if (err instanceof Anthropic.BadRequestError) return `The API rejected the request: ${err.message}`;
+  if (err instanceof Anthropic.APIError) return `API error ${err.status ?? ""}: ${err.message}`;
+  if (err?.message?.includes("Could not resolve authentication")) return "No Claude credentials found. Run `ant auth login` or set ANTHROPIC_API_KEY, then restart Anvil Studio.";
+  return err?.message || String(err);
+}

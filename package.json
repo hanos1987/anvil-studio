@@ -1,0 +1,43 @@
+{
+  "name": "anvil-studio",
+  "version": "0.8.0",
+  "description": "An AI-driven multimedia workspace: you and a Claude-powered Project Manager build documents, web pages, images and 3D scenes side by side, with Blender on an optional backend agent.",
+  "license": "MIT",
+  "author": "Anvil Studio contributors",
+  "homepage": "https://github.com/hanos1987/anvil-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hanos1987/anvil-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hanos1987/anvil-studio/issues"
+  },
+  "keywords": [
+    "claude",
+    "ai-agent",
+    "creative-tools",
+    "three.js",
+    "blender",
+    "web-builder",
+    "image-editor",
+    "workspace"
+  ],
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "start:env": "node --env-file=.env server/index.js",
+    "test": "node test/risk.mjs",
+    "check": "node --check server/index.js && node --check backend/agent.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.341",
+    "@anthropic-ai/sdk": "^1.19.0",
+    "linkedom": "^0.18.15",
+    "three": "0.187.0",
+    "zod": "^4.6.7"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

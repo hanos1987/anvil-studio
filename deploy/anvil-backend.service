@@ -1,0 +1,17 @@
+# /etc/systemd/system/anvil-backend.service  (the machine that runs Blender)
+# Replace YOUR_USER with the account that should run Blender.
+[Unit]
+Description=Anvil Studio backend agent (Blender)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=YOUR_USER
+WorkingDirectory=/opt/anvil-studio/backend
+EnvironmentFile=/etc/anvil-backend.env
+ExecStart=/usr/bin/node agent.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

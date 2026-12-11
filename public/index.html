@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anvil Studio</title>
+<link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+  <header id="top">
+    <button id="left-toggle" class="icon on" title="Hide the left pane">☰</button>
+    <div class="brand"><span class="anvil-mark">▲</span> Anvil Studio</div>
+    <div id="modes" class="seg" title="Mode switch"></div>
+    <div id="tools" class="seg" title="Cursor tool"></div>
+    <div class="spacer"></div>
+    <button id="undo" class="icon" title="Undo (Ctrl+Z)">↶</button>
+    <button id="redo" class="icon" title="Redo (Ctrl+Shift+Z)">↷</button>
+    <a id="export" class="btn" href="api/export" title="Download the page as index.html">Export</a>
+    <a id="export-md" class="btn hidden" href="api/doc/export.md" title="Download the document as Markdown">Export .md</a>
+    <span id="full-access" class="pill danger hidden" title="The PM can run commands and change files on this computer">⚠ PM has full PC access</span>
+    <span id="backend" class="pill hidden" title="Blender backend">Blender</span>
+    <span id="conn" class="dot" title="Connection"></span>
+    <form method="post" action="logout" id="logout-form"><button class="icon" title="Sign out">⏻</button></form>
+  </header>
+
+  <div id="main">
+    <aside id="left">
+      <div class="tabs" data-group="left">
+        <button data-tab="outline" class="on" id="left-first">Page</button>
+        <button data-tab="history">History</button>
+        <button data-tab="commands">Commands</button>
+        <button id="left-hide" class="icon left-hide" title="Hide the left pane">«</button>
+      </div>
+      <div class="pane" id="tab-outline"><div id="outline"></div><div id="scene-list" class="hidden"></div></div>
+      <div class="pane hidden" id="tab-history"><div id="history"></div></div>
+      <div class="pane hidden" id="tab-commands">
+        <p class="hint">Every control is one of these commands. The PM uses the same list as its tools.</p>
+        <div id="commands"></div>
+      </div>
+    </aside>
+
+    <section id="center">
+      <div class="tabs" data-group="center">
+        <button data-tab="preview" class="on">Preview</button>
+        <button data-tab="flow">Flow</button>
+        <button data-tab="code">Code</button>
+        <div class="spacer"></div>
+        <div id="devices" class="seg small">
+          <button data-w="100%" class="on" title="Desktop">Desktop</button>
+          <button data-w="820px" title="Tablet">Tablet</button>
+          <button data-w="390px" title="Phone">Phone</button>
+        </div>
+      </div>
+
+      <div class="pane" id="tab-preview">
+        <div id="frame-wrap"><iframe id="frame" title="Page preview"></iframe></div>
+        <div id="selbar" class="selbar"><span id="selinfo">Click anything in the page to point at it.</span></div>
+      </div>
+
+      <div class="pane hidden" id="tab-flow">
+        <div class="flow-bar">
+          <button id="flow-add" class="btn">+ Box</button>
+          <span class="hint">Drag boxes to move them. Click ● on one box, then a second box, to draw an arrow.</span>
+        </div>
+        <div id="flow"><svg id="flow-lines"></svg></div>
+      </div>
+
+      <div class="pane hidden" id="tab-code">
+        <div class="flow-bar">
+          <button id="code-apply" class="btn primary">Apply</button>
+          <button id="code-reload" class="btn">Reload</button>
+          <span class="hint">Edit the page HTML directly. Apply makes it one undoable step.</span>
+        </div>
+        <textarea id="code" spellcheck="false"></textarea>
+      </div>
+
+      <div class="pane hidden" id="tab-viewport">
+        <div class="flow-bar" id="shape-bar">
+          <span class="hint">Add:</span>
+          <button class="btn" data-shape="box">Box</button><button class="btn" data-shape="sphere">Sphere</button>
+          <button class="btn" data-shape="cylinder">Cylinder</button><button class="btn" data-shape="cone">Cone</button>
+          <button class="btn" data-shape="plane">Plane</button><button class="btn" data-shape="torus">Torus</button>
+          <button class="btn" data-shape="capsule">Capsule</button>
+          <div class="spacer"></div>
+          <button class="btn" id="obj-dup" title="Duplicate the selected object">Duplicate</button>
+          <button class="btn" id="obj-del" title="Delete the selected object">Delete</button>
+          <button class="btn" id="obj-frame" title="Point the camera at the selection">Frame</button>
+          <button class="btn primary" id="play" title="Walk around the scene in first person. Edits keep landing while you play.">▶ Play</button>
+        </div>
+        <div id="viewport"><div id="viewport-msg" class="hint">Loading the 3D viewport…</div></div>
+        <div id="selbar3d" class="selbar">Click an object to point at it. Drag a .glb from the media pane to drop it in.</div>
+      </div>
+
+      <div class="pane hidden" id="tab-doc">
+        <div class="flow-bar doc-bar" id="doc-bar">
+          <select id="doc-block" title="Paragraph style">
+            <option value="p">Normal text</option><option value="h1">Title</option><option value="h2">Heading 1</option>
+            <option value="h3">Heading 2</option><option value="h4">Heading 3</option><option value="blockquote">Quote</option><option value="pre">Code</option>
+          </select>
+          <button class="icon" data-cmd="bold" title="Bold (Ctrl+B)"><b>B</b></button>
+          <button class="icon" data-cmd="italic" title="Italic (Ctrl+I)"><i>I</i></button>
+          <button class="icon" data-cmd="underline" title="Underline (Ctrl+U)"><u>U</u></button>
+          <button class="icon" data-cmd="strikeThrough" title="Strikethrough"><s>S</s></button>
+          <span class="sep"></span>
+          <button class="icon" data-cmd="insertUnorderedList" title="Bulleted list">•≡</button>
+          <button class="icon" data-cmd="insertOrderedList" title="Numbered list">1≡</button>
+          <button class="icon" data-cmd="insertHorizontalRule" title="Line">―</button>
+          <span class="sep"></span>
+          <button class="icon" id="doc-link" title="Link (Ctrl+K)">🔗</button>
+          <select id="doc-image" title="Insert an image from the media pane"><option value="">🖼 Image…</option></select>
+          <button class="icon" data-cmd="removeFormat" title="Clear formatting">⌀</button>
+          <div class="spacer"></div>
+          <span id="doc-saved" class="hint">Saved</span>
+        </div>
+        <div id="doc-scroll">
+          <div id="doc-page">
+            <input id="doc-title" spellcheck="false" maxlength="200" placeholder="Untitled document" title="Document name">
+            <div id="doc-body" contenteditable="true" spellcheck="true" data-placeholder="Start typing, or ask the PM to write something…"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane hidden" id="tab-image"></div>
+
+      <div class="pane hidden" id="mode-placeholder"></div>
+    </section>
+  </div>
+
+  <footer id="media">
+    <div class="media-head">
+      <button id="media-toggle" class="icon" title="Fold the media pane away">▾</button>
+      <strong>Media</strong>
+      <label class="btn">Upload<input id="upload" type="file" multiple hidden></label>
+      <button id="add-url" class="btn">+ Link</button>
+      <button id="import-project" class="btn" title="Bring in a project from a folder on this computer or a git repository">Import project</button>
+      <span class="hint">Drag an asset onto the page to place it. Drop files here to upload.</span>
+    </div>
+    <div class="media-body">
+      <div id="assets"></div>
+      <div id="player"><span class="hint">Click an asset to play or view it.</span></div>
+    </div>
+  </footer>
+
+  <div id="pm">
+    <div id="pm-resize" title="Drag to resize"></div>
+    <div class="pm-head">
+      <strong>PM</strong>
+      <select id="model" title="Model that runs the PM"></select>
+      <select id="effort" title="Effort">
+        <option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option>
+      </select>
+      <div class="spacer"></div>
+      <button id="pm-clear" class="icon" title="Clear the chat">⌫</button>
+      <button id="pm-min" class="icon" title="Hide the PM panel">⇥</button>
+    </div>
+    <div id="pm-access" class="hidden">
+      <span>⚠ Full access to this PC · <code id="pm-workdir"></code> · <span id="pm-approval"></span></span>
+      <label title="Run even risky steps without asking until you clear the chat or Studio restarts"><input type="checkbox" id="allow-all"> Allow all this session</label>
+    </div>
+    <div id="chat"></div>
+    <div id="pm-status"></div>
+    <div id="pointer" class="hidden"></div>
+    <div class="pm-input">
+      <textarea id="msg" rows="2" placeholder="Ask the PM… (click the page first to point at something)"></textarea>
+      <button id="send" class="btn primary">Send</button>
+      <button id="stop" class="btn hidden">Stop</button>
+    </div>
+  </div>
+  <button id="pm-open" class="hidden" title="Show the PM panel">⇤ PM</button>
+
+  <div id="toast"></div>
+  <script type="importmap">
+  { "imports": { "three": "./vendor/three/build/three.module.js", "three/addons/": "./vendor/three/examples/jsm/" } }
+  </script>
+  <script src="static/mediaviewer.js"></script>
+  <script src="static/app.js"></script>
+  <script src="static/imageengine.js"></script>
+  <script src="static/imageedit.js"></script>
+  <script type="module" src="static/scene3d.js"></script>
+  <script type="module" src="static/modelpreview.js"></script>
+</body>
+</html>

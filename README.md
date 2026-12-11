@@ -1,0 +1,181 @@
+# Anvil Studio
+
+An AI-driven multimedia workspace in your browser. You and the Project Manager (PM), a Claude-powered agent docked on the right, build documents, web pages, images and 3D scenes side by side. Every button is a named command that both you and the PM can call, so the PM can do anything you can.
+
+> **Early and experimental.** Expect rough edges. Read [SECURITY.md](SECURITY.md) before exposing an instance to a network.
+
+## Features
+
+- **Import a project:** the Import project button (or ask the PM, like "pull in my-game") brings in a folder from this computer or a git repo. Its images, video, audio and models land in the media pane, and the PM can read every file, put its docs in the document and load its HTML pages into Web mode. Hidden files and secrets like `.env` and keys are never read.
+- **Doc mode:** where Studio opens. A blank page like a Word doc: headings, bold, italic, lists, links, quotes, images from the media pane. It saves as you type, and Export gives you .html (opens in Word) or .md. Select text to point the PM at it ("rewrite this").
+- **Web mode:** live site builder. Click an element to point at it, edit text in place, drop images on the page.
+- **3D mode:** a three.js viewport in the browser. Gray-box with shapes, move/rotate/scale with the gizmo, drop in .glb models.
+- **Image mode:** a layered picture editor, like a small Photoshop. Layers (add, duplicate, reorder, merge, flatten, hide, lock, opacity, 16 blend modes), brush and eraser (size, hardness, opacity), paint bucket, rectangle, ellipse and lasso selections plus the magic wand (Shift adds, Alt takes away), crop, resize, canvas size, rotate and flip for the image or one layer, text, eyedropper, adjustments with live preview (brightness/contrast, hue/saturation, levels, curves, color balance, vibrance, threshold, posterize, invert, grayscale, sepia) and filters (blur, sharpen, noise, pixelate, edges, emboss). Every edit is an undoable step. Open a picture with **Edit** on its media pane tile; File › Export saves PNG, JPEG or WebP back to the media pane. Keys: V move, B brush, E eraser, G fill, M select, L lasso, W wand, C crop, T text, I picker, H or Space to pan, [ ] brush size, X swap colors, Ctrl+D deselect, wheel to zoom, 0 fit, 1 actual size.
+- **The PM edits pictures too:** every tool is a PM command, and it can look at the image (or one layer, or a zoomed region with a grid) to check its work. Draw a rough sketch, say "draw this better", and it looks at your sketch, redraws it neatly on a new layer with clean vector shapes, compares, fixes, and hides your sketch.
+- **AI redraw (optional):** with ComfyUI on the machine Studio runs on, the PM can also turn a sketch into a painted, finished picture on your own GPU. See [AI redraw](#ai-redraw-optional).
+- **Media in the chat:** the PM can put pictures, audio and video in its replies (from the media pane, a file on this computer, a viewport picture or a web address). Click one to pop it out: zoom with the wheel, drag to pan, Fit, 1:1, rotate, next and previous; audio and video get play, seek, volume, speed, loop, frame steps and full screen. Download it or add it to the media pane from there. The media pane's player has the same pop-out (⤢).
+- **Folding panes:** ☰ in the top bar (or « in the left pane) hides the left pane; ▾ folds the media pane. Both are remembered, and the PM can open or close them too.
+- **PM vision:** the PM can see the 3D viewport. It asks your open Studio tab to render the scene (your own camera, or front, side, top and close-ups of one object) and looks at the pictures, and it checks its work that way after edits. The pictures it looked at show as thumbnails in the chat. It needs a Studio tab open; with none it works from the scene data.
+- **Play:** press ▶ Play in 3D mode and walk the scene in first person (WASD, mouse, Space, Shift). Press **T** on anything you're looking at: the game freezes, that object is attached to your message, and the PM edits it in front of you. Click the viewport to keep playing from the same spot. Esc pauses, Q leaves play. Every edit is an undoable step.
+- **Blender backend (optional):** a small agent runs Blender headless on any machine you choose for converting FBX/OBJ/STL and so on to .glb, and for Blender Python scripts. CAD comes later on the same agent.
+- App and CAD modes are placeholders for now.
+
+## How it fits together
+
+```
+browser ──https──> your reverse proxy (nginx / Caddy) ──> Studio on 127.0.0.1:4646
+                                                            │  (optional, private network only)
+                                                            └──> backend agent :4747 -> Blender
+```
+
+Studio is a Node.js web app. It can run on one machine with everything else, or on a server with the Blender agent on a second machine reached over a private network (a VPN, WireGuard, Tailscale or a LAN). The agent should never be on a public interface.
+
+## Quick start (one machine)
+
+Needs Node 20+.
+
+```bash
+git clone https://github.com/hanos1987/anvil-studio.git
+cd anvil-studio
+npm install
+cp .env.example .env      # set STUDIO_PASSWORD (12+ characters) and the PM sign-in below
+npm run start:env         # http://127.0.0.1:4646/
+```
+
+For a quick try on your own machine only, `STUDIO_AUTH=off npm start` skips the login. Never do that on anything others can reach.
+
+## Sign the PM in
+
+The PM runs through the Claude Agent SDK, which drives Claude Code with your Claude Pro or Max sign-in, so you don't need an API key. `npm install` brings the Claude Code runtime with it.
+
+```bash
+node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude setup-token
+# (use the folder for your platform, or `claude setup-token` if Claude Code is installed)
+# Open the link it prints, sign in, paste the code back. It prints a long-lived token.
+# Put it in your env file:
+#   PM_BACKEND=cli
+#   CLAUDE_CODE_OAUTH_TOKEN=<the token>
+```
+
+Prefer an API key? Set `PM_BACKEND=api` and `ANTHROPIC_API_KEY=...` instead. Pick the PM's model and effort in the chat header; usage counts toward your own Claude plan or API account. Keep these tokens in an env file with mode 600, never in the repo.
+
+## Server install (Linux, systemd)
+
+```bash
+# as root
+useradd --system --create-home --shell /usr/sbin/nologin anvil
+mkdir -p /opt/anvil-studio /var/lib/anvil-studio && chown anvil:anvil /var/lib/anvil-studio
+git clone https://github.com/hanos1987/anvil-studio.git /opt/anvil-studio
+cd /opt/anvil-studio && npm install --omit=dev
+cp deploy/studio.env.example /etc/anvil-studio.env && chmod 600 /etc/anvil-studio.env
+nano /etc/anvil-studio.env            # STUDIO_PASSWORD, PM sign-in, BASE_PATH
+cp deploy/anvil-studio.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now anvil-studio
+curl -s localhost:4646/studio/healthz  # should print {"ok":true}
+```
+
+Then put Studio behind HTTPS: add `deploy/nginx-studio.conf` inside your site's `server { }` block and run `nginx -t && systemctl reload nginx`, or use `deploy/Caddyfile.snippet` with Caddy. Open `https://your-domain/studio/` and sign in.
+
+To update: `cd /opt/anvil-studio && git pull && npm install --omit=dev && systemctl restart anvil-studio`.
+
+### Full access to the computer (optional)
+
+Off by default, and **read [SECURITY.md](SECURITY.md) first: full access is remote control of the computer** for anyone who can sign in. Use a long, unique password and HTTPS.
+
+With it off, the PM then has Studio's commands and web search only. With it on, the PM also gets Claude Code's own tools (Bash, Read, Write, Edit, Glob, Grep, NotebookEdit, WebFetch, WebSearch, TodoWrite) on the computer Studio runs on.
+
+- Ordinary work just runs: reading, searching, editing and writing files, building and running projects, git commits, checking services, Studio commands and Blender scripts.
+- Risky steps show in the chat with **Allow** and **Deny** and wait for your click: recursive or broad deletes, disks and partitions, starting or stopping services, installing system software, users and permissions, firewall and SSH, shutdown and reboot, files that may hold passwords or keys, changes to system folders, `git push`, and git commands that throw work away. The card says why it's asking. The rules are in `server/risk.js`; they catch honest mistakes, they aren't a sandbox.
+- `PM_APPROVAL` changes this: `risky` (default) as above, `all` asks before every Bash, Write and Edit, `none` never asks.
+- "Allow all this session" in the PM panel skips the asking until you clear the chat or Studio restarts.
+- Every call, allowed or not, is written to `pm-commands.log` in `ANVIL_DATA`.
+- A red "full access" badge shows in the top bar while it's on.
+
+Turn it on (safe to paste twice):
+
+```bash
+sed -i '/^PM_FULL_ACCESS=/d;/^PM_WORKDIR=/d' /etc/anvil-studio.env
+printf 'PM_FULL_ACCESS=1\nPM_WORKDIR=/srv/projects\n' >> /etc/anvil-studio.env   # any folder the service user can use
+```
+
+The service runs as the `anvil` user, so the PM can only reach what `anvil` can. To give it the whole computer, run the service as root. This is a choice, not the default:
+
+```bash
+mkdir -p /etc/systemd/system/anvil-studio.service.d
+printf '[Service]\nUser=root\nGroup=root\nProtectSystem=no\nNoNewPrivileges=no\n' > /etc/systemd/system/anvil-studio.service.d/full-access.conf
+systemctl daemon-reload && systemctl restart anvil-studio
+```
+
+To undo it: `rm /etc/systemd/system/anvil-studio.service.d/full-access.conf && chown -R anvil:anvil /var/lib/anvil-studio && systemctl daemon-reload && systemctl restart anvil-studio`, and set `PM_FULL_ACCESS=0`.
+
+The PM is told never to restart Studio itself, since that would cut off the chat.
+
+## Blender backend agent (optional)
+
+Needs Node 20+ and Blender 4.x or later on the machine that will run it. It has no dependencies.
+
+1. Make a token: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
+2. Copy the `backend` folder to that machine.
+3. **Linux:** copy `deploy/backend.env.example` to `/etc/anvil-backend.env` (mode 600), fill it in, set `User=` in `deploy/anvil-backend.service` to an unprivileged account, and install the unit.
+   **Windows:** edit `deploy/start-backend.ps1` (paste the token, set `HOST`), then run `powershell -ExecutionPolicy Bypass -File deploy\start-backend.ps1`. Task Scheduler can start it at login.
+4. Set `HOST` to `127.0.0.1` if Studio runs on the same machine, or to that machine's private-network address otherwise.
+5. In Studio's env file set `BACKEND_URL=http://<agent address>:4747` and `BACKEND_TOKEN=<same token>`, then restart Studio. The **Blender** pill at the top turns green when it can reach the agent.
+
+Check it: `curl -H "Authorization: Bearer <token>" http://<agent address>:4747/health`.
+
+`ALLOW_SCRIPTS=1` lets the PM run arbitrary Blender Python on that machine. It's off by default; see [SECURITY.md](SECURITY.md) before turning it on.
+
+## AI redraw (optional)
+
+Off by default. It turns a rough sketch into a finished picture that follows its shapes, using ControlNet scribble in a local [ComfyUI](https://github.com/comfyanonymous/ComfyUI) on the machine where Studio runs. No API keys; nothing leaves that machine. It needs an NVIDIA GPU with about 6 GB or more.
+
+1. Install ComfyUI (its README has the steps) and start it: `python main.py --listen 127.0.0.1 --port 8188`.
+2. Put a Stable Diffusion 1.5 checkpoint in `ComfyUI/models/checkpoints/` (the default name is `v1-5-pruned-emaonly.safetensors`) and the ControlNet scribble model `control_v11p_sd15_scribble.pth` in `ComfyUI/models/controlnet/`.
+3. In your env file set `IMAGE_AI=comfyui`, then `systemctl restart anvil-studio`. The startup log line says "AI redraw: ComfyUI at …".
+
+Other models work too: build the graph in ComfyUI, use Workflow › Export (API), put `{{IMAGE}}`, `{{PROMPT}}`, `{{NEGATIVE}}`, `{{SEED}}`, `{{STEPS}}`, `{{STRENGTH}}`, `{{WIDTH}}`, `{{HEIGHT}}` where they belong, and point `COMFYUI_WORKFLOW` at the file. `deploy/comfyui-scribble-sd15.json` is the default to copy from.
+
+## Settings (web app)
+
+| Setting | What it does |
+| --- | --- |
+| `STUDIO_PASSWORD` | Login password. Required unless `STUDIO_AUTH=off`. |
+| `BASE_PATH` | URL prefix, like `/studio`. Empty to serve at `/`. |
+| `HOST`, `PORT` | Where it listens. Default `127.0.0.1:4646`. |
+| `ANVIL_DATA` | Workspace, chat, uploads and the session secret. Default `./data`. |
+| `PM_BACKEND` | `cli` (default): Claude subscription through the Claude Agent SDK. `api`: Claude API key. |
+| `CLAUDE_CODE_OAUTH_TOKEN` | cli mode: the token from `claude setup-token`. |
+| `CLAUDE_CONFIG_DIR` | cli mode: where Claude Code keeps the PM's sessions. Use a folder under `ANVIL_DATA`. |
+| `ANTHROPIC_API_KEY` | api mode: Claude API key. Ignored in cli mode. |
+| `PM_FULL_ACCESS` | cli mode: `1` gives the PM Bash, files and web fetch on this computer, with Allow / Deny on each Bash, Write and Edit. Default off. |
+| `PM_APPROVAL` | With full access: `risky` (default) asks only before risky steps, `all` before every Bash, Write and Edit, `none` never. |
+| `PM_WORKDIR` | Full access: the folder the PM starts in. Default: the service user's home folder. |
+| `BACKEND_URL`, `BACKEND_TOKEN` | The optional Blender backend agent. |
+| `IMAGE_AI` | `comfyui` turns on AI redraw in Image mode. Default off. |
+| `COMFYUI_URL` | Where ComfyUI listens. Default `http://127.0.0.1:8188`. |
+| `COMFYUI_WORKFLOW` | An API-format workflow with placeholders. Default `deploy/comfyui-scribble-sd15.json`. |
+| `COMFYUI_CHECKPOINT`, `COMFYUI_CONTROLNET` | Model file names for the default workflow. |
+| `SESSION_SECRET` | Optional; otherwise one is made and kept in `ANVIL_DATA`. |
+
+## How it's built
+
+- `server/registry.js`: the action registry. Every command has a name, a description and an input schema. The UI calls them through `POST api/action`, and the PM gets the same list as its tools. `api/actions` lists them.
+- `server/doc.js`: Doc mode, the blank page Studio opens on. One rich-text document kept as clean HTML, with an id on every block (d1, d2, ...) so the PM can edit "the second paragraph". Exports to Markdown and HTML (Word opens the HTML file).
+- `server/workspace.js`: the single source of truth (doc, page, scene, assets, flow), with named undo history. Every browser stays in sync over server-sent events.
+- `server/scene.js`: the 3D scene as data (meters, degrees, y up), with world bounds the PM can read.
+- `server/pm.js`: the PM. In cli mode the action registry is an in-process MCP server handed to the Claude Agent SDK, with every built-in Claude Code tool turned off unless `PM_FULL_ACCESS=1`; in api mode it runs its own tool loop on the Messages API. Default model Sonnet 5.5, switchable in the chat header.
+- `server/auth.js`: password login with a signed cookie, and a limit on wrong tries.
+- `server/backend.js` and `backend/agent.js`: the link to the backend agent and the agent itself (`backend/blender/*.py` run inside Blender).
+- `public/scene3d.js`: the three.js viewport and play mode. three.js is served from `node_modules` at `vendor/three/`.
+
+## Licensing and Blender
+
+Anvil Studio is released under the [MIT License](LICENSE).
+
+Blender (and FreeCAD, planned for CAD mode) are GPL-licensed. Anvil Studio never links to them or bundles them: the agent starts Blender as a **separate process** (`blender --background --python ...`) and talks to it through files and command-line arguments. That keeps Studio's own code under MIT. The small scripts in `backend/blender/` run inside Blender and use its Python API; they're MIT too, which is GPL-compatible. You install Blender yourself under its own license.
+
+Dependencies keep their own licenses: three.js (MIT), linkedom (ISC), zod (MIT), the Anthropic SDK (Apache-2.0), and the Claude Agent SDK (Anthropic's own terms, see its package README). The PM uses your own Claude subscription or API key, under Anthropic's terms.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately, as described in [SECURITY.md](SECURITY.md).

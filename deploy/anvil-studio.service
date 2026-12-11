@@ -1,0 +1,20 @@
+# /etc/systemd/system/anvil-studio.service  (the machine that serves Studio)
+[Unit]
+Description=Anvil Studio web app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=anvil
+Group=anvil
+WorkingDirectory=/opt/anvil-studio
+EnvironmentFile=/etc/anvil-studio.env
+ExecStart=/usr/bin/node server/index.js
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/anvil-studio
+
+[Install]
+WantedBy=multi-user.target

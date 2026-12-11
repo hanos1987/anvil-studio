@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675">
+  <rect width="1200" height="675" fill="#1b1d22"/>
+  <rect x="24" y="24" width="1152" height="48" rx="8" fill="#2a2d34"/>
+  <rect x="24" y="92" width="840" height="430" rx="8" fill="#23262c"/>
+  <rect x="884" y="92" width="292" height="559" rx="8" fill="#2a2d34"/>
+  <rect x="24" y="542" width="840" height="109" rx="8" fill="#2a2d34"/>
+  <text x="444" y="315" fill="#8a8f99" font-family="sans-serif" font-size="28" text-anchor="middle">Screenshot coming soon</text>
+  <text x="1030" y="370" fill="#8a8f99" font-family="sans-serif" font-size="18" text-anchor="middle">PM chat</text>
+  <text x="444" y="602" fill="#8a8f99" font-family="sans-serif" font-size="18" text-anchor="middle">Assets</text>
+</svg>

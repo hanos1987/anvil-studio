@@ -1,0 +1,13 @@
+# Caddy: serve Anvil Studio under /studio on an existing site.
+# Set BASE_PATH=/studio in Studio's environment to match.
+example.com {
+    redir /studio /studio/ 301
+    handle /studio/* {
+        reverse_proxy 127.0.0.1:4646 {
+            flush_interval -1    # live updates use server-sent events
+        }
+    }
+    request_body {
+        max_size 200MB           # model uploads
+    }
+}
