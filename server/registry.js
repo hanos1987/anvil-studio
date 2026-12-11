@@ -413,6 +413,33 @@ export const ACTIONS = [
     },
   },
   {
+    name: "set_timer",
+    group: "timers",
+    description: "Set a timer for yourself: a follow-up check instead of waiting for the person to ask again (\"check back in 10 minutes\", \"revisit this tomorrow morning\"). Give exactly one of minutes (from now) or at (\"YYYY-MM-DD HH:MM\" in the person's local time; work it out from the current time in [Workspace right now], never guess). A day with no time (\"tomorrow\") means a sensible hour like 09:00, not midnight. When it fires you get a turn (not from the person) with the note; act on it like a message. project sends it to that project's lead instead. Timers survive a restart.",
+    input_schema: obj({ note: str("What to check or do when it fires, with the context you'll need"), minutes: num("Minutes from now"), at: str("YYYY-MM-DD HH:MM in the person's time"), project: str("A project's lead gets it instead of you") }, ["note"]),
+    run: (ctx, a) => {
+      const hub = leadHub(ctx);
+      const target = a.project ? hub.find(a.project).id : "pm";
+      const t = hub.timers.add({ note: a.note, minutes: a.minutes, at: a.at, target });
+      const v = hub.timers.view().find((x) => x.id === t.id);
+      return `Timer ${t.id} set for ${v.when} (in ${v.in_minutes} min)${target !== "pm" ? `, for the ${hub.agent(target).project.name} lead` : ""}.`;
+    },
+  },
+  {
+    name: "list_timers",
+    group: "timers",
+    description: "The timers you've set and when each fires. Check it before answering \"what's coming up?\" or setting one that may already exist.",
+    input_schema: obj({}),
+    run: (ctx) => leadHub(ctx).timers.text(),
+  },
+  {
+    name: "cancel_timer",
+    group: "timers",
+    description: "Cancel a timer by its id (from list_timers).",
+    input_schema: obj({ id: str("Timer id like t1ab2") }, ["id"]),
+    run: (ctx, a) => (leadHub(ctx).timers.remove(String(a.id)) ? `Cancelled ${a.id}.` : `No timer ${a.id}. ${leadHub(ctx).timers.text()}`),
+  },
+  {
     name: "read_lead_chat",
     group: "leads",
     description: "Read a lead's chat as it stands: what it was asked, what it said and the commands it ran, newest last. Doesn't interrupt it or start a turn. Use it to see what a lead is really doing instead of asking it.",

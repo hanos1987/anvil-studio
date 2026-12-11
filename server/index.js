@@ -52,6 +52,20 @@ memory.setup({ dir: path.join(dataDir, "memory"), broadcast, current: () => pm?.
 pm = new PM(ws, dataDir, assetDir, broadcast);
 // One lead per project, each locked to it, with its own chat and memory.
 const hub = new LeadHub({ ws, dataDir, assetDir, broadcast, pm });
+
+// Scheduled check-ins: every PM_CHECKIN_MIN minutes (0 = off) the idle main PM
+// looks over the leads, but only when a lead did something since the last one.
+const CHECKIN_MIN = Number(process.env.PM_CHECKIN_MIN ?? 30);
+const CHECKIN_PROMPT = "[Scheduled check-in, not a message from the person] Quickly look across the project leads (list_leads, read_lead_chat) for anything that looks stuck, stalled or off track since you last checked. If everything looks fine, say so in one short line; there's no need to message every lead just to confirm.";
+let lastCheckin = Date.now();
+if (CHECKIN_MIN > 0) {
+  setInterval(() => {
+    if (pm.busy || pm.queue.length || !hub.size()) return;
+    if (!hub.activeSince(lastCheckin)) return; // nothing happened: save the usage
+    lastCheckin = Date.now();
+    pm.send(CHECKIN_PROMPT, null, { from: "checkin" }).catch(() => {});
+  }, CHECKIN_MIN * 60000).unref();
+}
 // Which chat a request is for: "pm" (the main PM) or a project id.
 function agentOf(id) {
   const a = hub.agent(id);
@@ -226,6 +240,10 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { ok: false, error: err.message });
       }
     }
+    if (req.method === "POST" && p === "/api/timers/cancel") {
+      const { id } = await readJson(req);
+      return send(res, hub.timers.remove(String(id || "")) ? 200 : 404, { ok: true, timers: hub.timers.view() });
+    }
     if (req.method === "GET" && p === "/api/usage") return send(res, 200, agentOf(agentQ).usageStats(Number(url.searchParams.get("last")) || 50));
     if (req.method === "GET" && p === "/api/chat") {
       const a = agentOf(agentQ);
@@ -249,6 +267,7 @@ const server = http.createServer(async (req, res) => {
       res.write(`event: pm_status\ndata: ${JSON.stringify({ busy: pm.busy, text: pm.busy ? "Working…" : "", agent: "pm" })}\n\n`);
       res.write(`event: pm_mode\ndata: ${JSON.stringify({ ...pm.modeInfo(), agent: "pm" })}\n\n`);
       res.write(`event: leads\ndata: ${JSON.stringify({ leads: hub.list() })}\n\n`);
+      res.write(`event: timers\ndata: ${JSON.stringify({ timers: hub.timers.view() })}\n\n`);
       clients.add(res);
       const ping = setInterval(() => res.write(": ping\n\n"), 25000);
       req.on("close", () => {

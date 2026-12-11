@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PM } from "./pm.js";
 import { Memory } from "./memory.js";
+import { Timers } from "./timers.js";
 
 const ASK_WAIT_MS = Number(process.env.LEAD_ASK_WAIT_MS) || 10 * 60 * 1000;
 
@@ -23,6 +24,16 @@ export class LeadHub {
     fs.mkdirSync(this.dir, { recursive: true });
     pm.hub = this;
     this.sync();
+    // The main PM's timers: each fires as a turn of the PM (or a lead).
+    this.timers = new Timers({
+      file: path.join(dataDir, "timers.json"),
+      onChange: (list) => this.broadcastRaw("timers", { timers: list }),
+      fire: (t) => {
+        const a = this.agent(t.target) || this.pm;
+        const late = Date.now() - t.fireAt > 60000 ? ` (it was due ${new Date(t.fireAt).toISOString().slice(0, 16).replace("T", " ")} UTC; Studio was off then)` : "";
+        a.send(`[Timer you set, not a message from the person${late}] ${t.note}`, null, { from: "timer" }).catch(() => {});
+      },
+    });
     // Opening (importing) a project makes its lead.
     ws.on("change", () => this.sync());
   }
@@ -167,6 +178,11 @@ export class LeadHub {
     }
     const head = `${lead.project.name} lead: ${lead.busy ? `working, busy_for_seconds ${Math.round((Date.now() - lead.busySince) / 1000)}` : "idle"}.`;
     return `${head}\n${out.trim() || "(empty chat)"}`;
+  }
+
+  // Did any lead do anything since t (a message in or out)?
+  activeSince(t) {
+    return this.all().some((l) => l.busy || l.display.some((e) => Date.parse(e.at) > t));
   }
 
   // Stops a lead's running turn (a hung or runaway one). Queued messages

@@ -120,7 +120,13 @@ How you build:
 - Test and debug for real: after writing code, run it (and its tests). If it fails, fix it and run it again. Don't say something works until you've run it and seen it work.
 - A command that takes longer than a couple of minutes goes in the background (Bash run_in_background, or \`cmd > /tmp/job.log 2>&1 &\`), then check it with a separate fast command (tail the log, check the pid). Don't re-run or wait on the same long command again.
 - Messages tagged [New message from the person while you work] arrived while you were busy. Each still gets its own turn after this one; factor it in now if it changes what you should be doing.`;
-const SYSTEM = system("the Project Manager (PM)");
+const SYSTEM =
+  system("the Project Manager (PM)") +
+  `
+
+Timers and check-ins:
+- When something should be checked later ("check back tomorrow", "remind me next week", a build that takes an hour), use set_timer with minutes from now or an exact at time worked out from the current time in [Workspace right now], never a guess. It fires as a turn for you, not a message to the person. Check list_timers before answering "what's coming up?" or setting a possible duplicate.
+- Messages tagged [Timer you set] or [Scheduled check-in] are not from the person. For a check-in, look across the leads (list_leads, read_lead_chat) for anything stuck, stalled or off track since the last check; if all looks fine, say so in one short line and don't message every lead.`;
 
 // The main PM, once projects have leads.
 const LEADS_NOTE = `
@@ -294,7 +300,7 @@ export class PM {
   // argument: they always work on its own project.
   toolList() {
     return toolDefs({ withGroup: true })
-      .filter((t) => (this.isLead ? t.group !== "leads" && !NOT_FOR_LEADS.has(t.name) : t.group !== "lead" && (this.hub || t.group !== "leads")))
+      .filter((t) => (this.isLead ? t.group !== "leads" && t.group !== "timers" && !NOT_FOR_LEADS.has(t.name) : t.group !== "lead" && (this.hub || (t.group !== "leads" && t.group !== "timers"))))
       .map((t) => {
         if (!this.isLead || !t.input_schema?.properties?.project) return t;
         const props = { ...t.input_schema.properties };
@@ -554,7 +560,8 @@ export class PM {
         this.save();
         await this.loop(pmEntry);
       }
-      if (!pmEntry.error) this.queueUpkeep(from === "pm" ? `(main PM) ${text}` : text, pmEntry);
+      // A routine check-in leaves memory alone.
+      if (!pmEntry.error && from !== "checkin") this.queueUpkeep(from === "pm" ? `(main PM) ${text}` : text, pmEntry);
     } catch (err) {
       const aborted = this.abort?.signal.aborted;
       if (!aborted) console.error("PM error:", err?.stack || err);

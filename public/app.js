@@ -128,6 +128,10 @@
       if ((d.agent || "pm") === "pm") mainMode = d;
       if ((d.agent || "pm") === agent) applyPmMode(d);
     });
+    es.addEventListener("timers", (e) => {
+      timers = JSON.parse(e.data).timers || [];
+      renderTimers();
+    });
     es.addEventListener("leads", (e) => {
       leads = JSON.parse(e.data).leads || [];
       if (agent !== "pm" && !leads.some((l) => l.id === agent)) switchAgent("pm");
@@ -311,6 +315,22 @@
   function fmt(text) {
     return esc(text).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   }
+  // Timers the PM set: a strip above the input, soonest first, each with ✕.
+  let timers = [];
+  function renderTimers() {
+    const box = $("#pm-timers");
+    const mine = timers.filter((t) => (t.target || "pm") === agent);
+    box.classList.toggle("hidden", !mine.length);
+    box.innerHTML = mine
+      .map((t) => `<span class="timer" title="${esc(t.note)}">⏰ ${esc(new Date(t.fireAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }))} · ${esc(t.note.slice(0, 40))}${t.note.length > 40 ? "…" : ""} <button data-timer="${esc(t.id)}" title="Cancel this timer">✕</button></span>`)
+      .join("");
+  }
+  $("#pm-timers").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-timer]");
+    if (!b) return;
+    const r = await fetch("api/timers/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: b.dataset.timer }) });
+    if (!r.ok) toast("That timer is gone already.");
+  });
   const SYS_FROM = { wake: "📨 Reports from the leads came in", timer: "⏰ A timer went off", checkin: "🕑 Scheduled check-in" };
   function renderChat() {
     const box = $("#chat");
@@ -320,7 +340,10 @@
         .map((c) => {
           if (c.role === "lead") return `<div class="msg lead"><div class="from">📨 ${esc(c.from || "A lead")} to the PM</div>${fmt(c.text)}</div>`;
           // Turns Studio started itself (lead reports, later timers and check-ins): a small line, not a bubble.
-          if (c.role === "user" && SYS_FROM[c.from]) return `<div class="msg sys">${SYS_FROM[c.from]}</div>`;
+          if (c.role === "user" && SYS_FROM[c.from]) return `<div class="msg sys">${SYS_FROM[c.from]}${c.from === "timer" ? `: ${esc(c.text.replace(/^\[[^\]]*\]\s*/, ""))}` : ""}</div>`;
+          // A check-in that found nothing folds into the same small line.
+          const prev = chat[chat.indexOf(c) - 1];
+          if (c.role === "pm" && prev?.from === "checkin" && !c.error && !(c.actions || []).some((a) => !a.ok) && (c.text || "").length < 240 && !(c.approvals || []).length) return `<div class="msg sys">${c.text ? `↳ ${esc(c.text)}` : busy ? "↳ …" : ""}</div>`;
           if (c.role === "user") {
             const q = c.queued ? `<div class="queued-tag">Queued, runs after this turn <button class="unqueue" data-unqueue="${esc(String(c.id))}" title="Take it out of the queue">✕</button></div>` : c.dropped ? `<div class="queued-tag">${esc(c.dropped)}</div>` : "";
             return `<div class="msg user ${c.from === "pm" ? "from-pm" : ""} ${c.queued ? "queued" : ""} ${c.dropped ? "dropped" : ""}">${c.from === "pm" ? `<div class="ptr">From the main PM</div>` : ""}${c.pointer ? `<div class="ptr">📍 ${esc(c.pointer.label || c.pointer.id)}</div>\n` : ""}${fmt(c.text)}${q}</div>`;
@@ -393,6 +416,7 @@
       applyPmMode(j.mode);
       renderChat();
     } catch {}
+    renderTimers();
     window.dispatchEvent(new CustomEvent("anvil-memory", { detail: { agent, switched: true } }));
   }
   $("#pm-agent").onchange = (e) => switchAgent(e.target.value);
