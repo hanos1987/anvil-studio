@@ -2,6 +2,7 @@
 // browser, the PM). Every change goes through mutate(), which
 // records a named, undoable history step and tells every client.
 import fs from "node:fs";
+import * as clock from "./clock.js";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import * as web from "./web.js";
@@ -191,6 +192,7 @@ export class Workspace extends EventEmitter {
     const doc = this.page();
     const sel = s.selected ? web.byId(doc, s.selected) : null;
     const lines = [
+      clock.nowLine(),
       `Mode: ${s.mode} | Cursor tool: ${s.tool} (tools in this mode: ${(TOOLS[s.mode] || []).join(", ")})`,
       `PM model: ${s.pm.model}, effort ${s.pm.effort}`,
       `Selected: ${sel ? web.describe(sel) : "nothing"}`,

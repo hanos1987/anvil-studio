@@ -160,6 +160,8 @@ Other models work too: build the graph in ComfyUI, use Workflow › Export (API)
 | `PM_MEMORY_MODEL` | Model for that pass. Default `claude-haiku-5-5`. |
 | `STUDIO_KEYS_FILE` | Where the 🔑 private keys are kept. Default `/etc/anvil-studio.keys.json` as root, else `~/.config/anvil-studio/keys.json`. |
 | `LEAD_ASK_WAIT_MS` | How long the main PM waits for a lead's answer before going on (the answer then comes as a report). Default 600000 (10 minutes). |
+| `PM_MAX_STEPS` | Most steps in one PM turn before it pauses. Default 400; `0` means no cap (Stop still works). |
+| `STUDIO_TZ` | Time zone for the PM's clock, like `Europe/Berlin`. Default: this computer's zone. |
 | `COMFYUI_URL` | Where ComfyUI listens. Default `http://127.0.0.1:8188`. |
 | `COMFYUI_WORKFLOW` | An API-format workflow with placeholders. Default `deploy/comfyui-scribble-sd15.json`. |
 | `COMFYUI_CHECKPOINT`, `COMFYUI_CONTROLNET` | Model file names for the default workflow. |
