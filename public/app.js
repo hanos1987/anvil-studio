@@ -332,7 +332,7 @@
           const seen = looks.length ? `<div class="looks" title="What the PM saw">${looks.map((f) => `<img src="api/look/${esc(f)}" alt="What the PM saw" loading="lazy" data-mv="${esc(`api/look/${f}`)}">`).join("")}</div>` : "";
           const shown = (c.actions || []).flatMap((a) => a.media || []);
           const mediaHtml = shown.length ? `<div class="chat-media">${shown.map(chatMediaHtml).join("")}</div>` : "";
-          return `<div class="msg pm">${body}${mediaHtml}${chips ? `<div class="chips">${chips}</div>` : ""}${seen}${approvals}${c.error ? `<div class="err">${esc(c.error)}</div>` : ""}<div class="model">${esc(c.model || "")}</div></div>`;
+          return `<div class="msg pm">${body}${mediaHtml}${chips ? `<div class="chips">${chips}</div>` : ""}${seen}${approvals}${c.error ? `<div class="err">${esc(c.error)}</div>` : ""}<div class="model"${c.usage ? ` title="${esc(`Input ${c.usage.input} uncached, ${c.usage.cache_read} from the cache, ${c.usage.cache_write} written to the cache. Output ${c.usage.output}.${c.usage.steps ? ` ${c.usage.steps} steps.` : ""}`)}"` : ""}>${esc(c.model || "")}${c.usage ? ` · cache ${c.usage.hit}%` : ""}</div></div>`;
         })
         .join("") || emptyHint();
     if (atBottom) box.scrollTop = box.scrollHeight;

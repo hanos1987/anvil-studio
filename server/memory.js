@@ -92,8 +92,10 @@ export class Memory {
 
   // The block that goes at the end of the PM's system prompt, every turn.
   // scope: an extra line on what this memory covers (a lead's project, say).
-  promptBlock(scope = "") {
-    const { text } = this.sheet();
+  // text: the sheet as it was when the chat started (kept the same so the
+  // cached prompt stays valid); later changes come in the person's message.
+  promptBlock(scope = "", frozen = null) {
+    const text = frozen ?? this.sheet().text;
     return `
 
 ## Memory (protected: this block is part of every turn and is never trimmed)

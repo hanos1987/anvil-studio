@@ -341,6 +341,18 @@ export const ACTIONS = [
 
   // ---- Private keys: names only; the values never come back ----
   {
+    name: "usage_stats",
+    group: "workspace",
+    description: "Token use for your recent turns: input, output, and how much came from the prompt cache (hit_rate, in percent). Use it when the person asks about usage or caching.",
+    input_schema: obj({ last: num("How many recent turns (default 50)") }),
+    run: (ctx, a) => {
+      if (!ctx.agent?.usageStats) throw new Error("No usage recorded here.");
+      const u = ctx.agent.usageStats(Math.max(1, Math.min(Number(a.last) || 50, 1000)));
+      if (!u.turns) return "No turns recorded yet.";
+      return `Last ${u.turns} turns: ${u.hit_rate}% of input from the cache (read ${u.cache_read}, written ${u.cache_write}, uncached ${u.input}), output ${u.output}.\nRecent: ${u.recent.map((r) => `${r.at.slice(11, 16)} ${r.hit}%`).join(", ")}`;
+    },
+  },
+  {
     name: "keys_list",
     group: "workspace",
     description: "List the private keys the person saved in the Keys panel (API keys and tokens): their names and notes, never the values. Commands get each as an environment variable by that name.",

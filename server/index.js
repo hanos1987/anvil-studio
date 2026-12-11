@@ -226,6 +226,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { ok: false, error: err.message });
       }
     }
+    if (req.method === "GET" && p === "/api/usage") return send(res, 200, agentOf(agentQ).usageStats(Number(url.searchParams.get("last")) || 50));
     if (req.method === "GET" && p === "/api/chat") {
       const a = agentOf(agentQ);
       return send(res, 200, { agent: a.id, display: a.display, busy: a.busy, mode: a.modeInfo() });

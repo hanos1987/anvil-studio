@@ -59,6 +59,30 @@ const MEMORY_MODEL = process.env.PM_MEMORY_MODEL || "claude-haiku-5-5";
 // Lead reports start a turn of the idle main PM (debounced).
 const WAKE_ON_REPORT = !/^(0|off|false|no)$/i.test(process.env.PM_WAKE_ON_REPORT || "on");
 const WAKE_DEBOUNCE_MS = Number(process.env.PM_WAKE_DEBOUNCE_MS) || 20000;
+// The memory block in the system prompt stays as it was when the chat (or the
+// CLI session) started, so the cached prompt isn't thrown away each time the
+// memory pass edits a line. Changes since then ride in the message instead.
+// PM_MEMORY_FREEZE=off puts the live sheet in the prompt every turn (the old way).
+const MEMORY_FREEZE = !/^(0|off|false|no)$/i.test(process.env.PM_MEMORY_FREEZE || "on");
+
+// Lines of the sheet text by their [mN] id, to say what changed.
+const sheetLines = (text) => {
+  const out = new Map();
+  for (const l of String(text || "").split("\n")) {
+    const id = /\[(m\d+)\]\s*$/.exec(l)?.[1];
+    if (id) out.set(id, l);
+  }
+  return out;
+};
+export function memoryChanges(before, after) {
+  if ((before || "") === (after || "")) return "";
+  const a = sheetLines(before);
+  const b = sheetLines(after);
+  const changed = [...b].filter(([id, l]) => a.get(id) !== l).map(([, l]) => l);
+  const gone = [...a.keys()].filter((id) => !b.has(id));
+  if (!changed.length && !gone.length) return "";
+  return `\n\n[Memory updated since your memory block was written. These lines are current and win over it]${changed.length ? `\n${changed.join("\n")}` : ""}${gone.length ? `\nRemoved: ${gone.join(", ")}` : ""}`;
+}
 
 const system = (role) => `You are ${role} inside Anvil Studio, a workspace where a person and you build things together, side by side. The person watches every change land live.
 
@@ -182,6 +206,10 @@ export class PM {
     this.inbox = []; // main PM: lead reports waiting for its next turn
     this.wakeTimer = null;
     this.file = path.join(dataDir, "chat.json");
+    this.memFrozen = null; // the sheet text in the system prompt for this chat
+    this.memSent = null; // the sheet text the model has been told about
+    this.refreeze = false;
+    this.usageFile = path.join(dataDir, "usage.jsonl");
     // Every event carries whose it is, so tabs show the right chat.
     this.broadcast = (event, data) => broadcast(event, { ...data, agent: this.id });
     this.busy = false;
@@ -193,6 +221,8 @@ export class PM {
       this.api = saved.api || [];
       this.cliSession = saved.cliSession || null;
       this.settings = saved.settings || {};
+      this.memFrozen = saved.memFrozen ?? null;
+      this.memSent = saved.memSent ?? null;
     } catch {
       this.settings = {};
       this.display = [];
@@ -278,12 +308,52 @@ export class PM {
     return args;
   }
   systemText() {
+    const frozen = MEMORY_FREEZE ? this.memFrozen : null;
     if (this.isLead) {
       const access = FULL_ACCESS ? leadFullNote(this.project, this.assetDir) : LIMITED_NOTE;
-      return system(`the Project Lead for "${this.project.name}"`) + leadNote(this.project) + access + keys.promptNote() + this.memory.promptBlock(`This memory is for "${this.project.name}" only.`);
+      return system(`the Project Lead for "${this.project.name}"`) + leadNote(this.project) + access + keys.promptNote() + this.memory.promptBlock(`This memory is for "${this.project.name}" only.`, frozen);
     }
     const leads = this.hub?.size() ? LEADS_NOTE : "";
-    return SYSTEM + leads + (FULL_ACCESS ? FULL_NOTE : LIMITED_NOTE) + keys.promptNote() + this.memory.promptBlock(leads ? "Keep project details out: one line per project at most (its lead keeps the rest)." : "");
+    return SYSTEM + leads + (FULL_ACCESS ? FULL_NOTE : LIMITED_NOTE) + keys.promptNote() + this.memory.promptBlock(leads ? "Keep project details out: one line per project at most (its lead keeps the rest)." : "", frozen);
+  }
+
+  // A new conversation (or one just compacted) starts from the memory as it
+  // is now. Otherwise the model hears about changes in the message.
+  memoryNote() {
+    const now = this.memory.sheet().text || "";
+    const fresh = PM_BACKEND === "cli" ? !this.cliSession : !this.api.length;
+    if (!MEMORY_FREEZE || fresh || this.refreeze || this.memFrozen == null) {
+      this.memFrozen = this.memSent = now;
+      this.refreeze = false;
+      return "";
+    }
+    const note = memoryChanges(this.memSent, now);
+    this.memSent = now;
+    return note;
+  }
+
+  // Token use for one turn, with how much came from the prompt cache.
+  recordUsage(pmEntry, u, extra = {}) {
+    if (!u) return;
+    const usage = { input: u.input_tokens || 0, cache_read: u.cache_read_input_tokens || 0, cache_write: u.cache_creation_input_tokens || 0, output: u.output_tokens || 0, ...extra };
+    const all = usage.input + usage.cache_read + usage.cache_write;
+    usage.hit = all ? Math.round((usage.cache_read / all) * 1000) / 10 : 0;
+    pmEntry.usage = usage;
+    this.update(pmEntry);
+    try {
+      fs.appendFileSync(this.usageFile, JSON.stringify({ at: new Date().toISOString(), agent: this.id, model: pmEntry.model, frozen: MEMORY_FREEZE, ...usage }) + "\n");
+    } catch {}
+  }
+
+  usageStats(last = 50) {
+    let rows = [];
+    try {
+      rows = fs.readFileSync(this.usageFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    } catch {}
+    rows = rows.slice(-last);
+    const sum = (k) => rows.reduce((n, r) => n + (r[k] || 0), 0);
+    const inAll = sum("input") + sum("cache_read") + sum("cache_write");
+    return { turns: rows.length, input: sum("input"), cache_read: sum("cache_read"), cache_write: sum("cache_write"), output: sum("output"), hit_rate: inAll ? Math.round((sum("cache_read") / inAll) * 1000) / 10 : 0, recent: rows.slice(-10) };
   }
 
   log(line) {
@@ -337,7 +407,7 @@ export class PM {
 
   save() {
     // Private key values never reach the disk here, only their names.
-    fs.writeFileSync(this.file, JSON.stringify(keys.redact({ display: this.display, api: this.api, cliSession: this.cliSession, settings: this.settings })));
+    fs.writeFileSync(this.file, JSON.stringify(keys.redact({ display: this.display, api: this.api, cliSession: this.cliSession, settings: this.settings, memFrozen: this.memFrozen, memSent: this.memSent })));
   }
   // Swap key values for their names in an entry, keeping the same object.
   clean(entry) {
@@ -375,6 +445,7 @@ export class PM {
     this.display = [];
     this.api = [];
     this.cliSession = null;
+    this.memFrozen = this.memSent = null;
     this.save();
     this.broadcast("chat_reset", {});
     if (this.allowAll) this.setAllowAll(false);
@@ -473,7 +544,7 @@ export class PM {
     // A lead sees its own project, not the list of all of them.
     let st = this.ws.stateText();
     if (this.isLead) st = st.split("\n").map((l) => (l.startsWith("Projects (") ? `Your project: ${this.project.id} "${this.project.name}" at ${this.project.root}` : l)).join("\n");
-    const content = `${said}${inbox}\n\n[Workspace right now]\n${st}${fmtPointer(pointer, this.ws)}`;
+    const content = `${said}${inbox}${this.memoryNote()}\n\n[Workspace right now]\n${st}${fmtPointer(pointer, this.ws)}`;
 
     try {
       if (PM_BACKEND === "cli") {
@@ -709,8 +780,11 @@ export class PM {
             pmEntry.model = m.message.model;
             this.update(pmEntry);
           }
+        } else if (m.type === "system" && m.subtype === "compact_boundary") {
+          this.refreeze = true; // the history was rewritten; next turn starts from today's memory
         } else if (m.type === "result") {
           result = m;
+          this.recordUsage(pmEntry, m.usage, { steps: m.num_turns || 0, cost_usd: m.total_cost_usd || 0 });
         }
       }
     };
@@ -721,6 +795,7 @@ export class PM {
       // A saved session that the CLI can no longer find: start a fresh one once.
       if (this.cliSession && !this.abort.signal.aborted && /session|resume|conversation/i.test(err?.message || "")) {
         this.cliSession = null;
+        this.memFrozen = this.memSent = this.memory.sheet().text || "";
         this.save();
         await consume(run(null));
       } else throw err;
@@ -746,6 +821,16 @@ export class PM {
 
   async loop(pmEntry) {
     const client = this.getClient();
+    const total = { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 };
+    let steps = 0;
+    try {
+      return await this.loopSteps(pmEntry, client, total, () => steps++);
+    } finally {
+      if (steps) this.recordUsage(pmEntry, total, { steps });
+    }
+  }
+
+  async loopSteps(pmEntry, client, total, counted) {
     for (let step = 0; step < MAX_STEPS; step++) {
       const { model, effort } = this.modelCfg();
       this.status(step === 0 ? "Thinking…" : "Checking the result…");
@@ -763,6 +848,8 @@ export class PM {
         ? await client.beta.messages.create({ ...params, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" }, opts)
         : await client.messages.create(params, opts);
 
+      counted();
+      for (const k of Object.keys(total)) total[k] += response.usage?.[k] || 0;
       // Keep the full content (thinking and fallback blocks included) so the
       // history stays append-only and valid for the next request.
       this.api.push({ role: "assistant", content: response.content });
