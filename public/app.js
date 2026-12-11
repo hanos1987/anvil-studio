@@ -12,6 +12,12 @@
   let chat = [];
   let lastMode = null;
   let busy = false;
+  // Whose chat the PM panel shows: "pm" (the main PM) or a project lead's id.
+  const AGENT_KEY = "anvilStudio.agent";
+  let agent = localStorage.getItem(AGENT_KEY) || "pm";
+  let leads = []; // [{ id, name, root, busy, waiting, model, effort, own }]
+  const unread = new Set(); // chats with news the person hasn't opened
+  let mainMode = null; // the main PM's mode info
   let paneSetters = {};
   let captureHandler = null; // set by scene3d.js
   const listeners = []; // other scripts (scene3d.js) and panes hook state updates here
@@ -69,8 +75,8 @@
   };
 
   // ---------- server calls ----------
-  async function act(name, input = {}) {
-    const r = await fetch("api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, input }) });
+  async function act(name, input = {}, extra = {}) {
+    const r = await fetch("api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, input, ...extra }) });
     const j = await r.json();
     if (!j.ok) toast(j.error);
     return j;
@@ -90,21 +96,43 @@
     es.onopen = () => $("#conn").classList.add("live");
     es.onerror = () => $("#conn").classList.remove("live");
     es.addEventListener("state", (e) => render(JSON.parse(e.data)));
+    // Chat events say whose chat they're for; other chats only get a dot.
+    const mine = (d) => {
+      const who = d.agent || "pm";
+      if (who === agent) return true;
+      unread.add(who);
+      renderAgents();
+      return false;
+    };
     es.addEventListener("chat", (e) => {
-      chat.push(JSON.parse(e.data).entry);
+      const d = JSON.parse(e.data);
+      if (!mine(d)) return;
+      chat.push(d.entry);
       renderChat();
     });
     es.addEventListener("chat_update", (e) => {
-      const entry = JSON.parse(e.data).entry;
-      const i = chat.findIndex((c) => c.id === entry.id);
-      if (i >= 0) chat[i] = entry;
+      const d = JSON.parse(e.data);
+      if ((d.agent || "pm") !== agent) return;
+      const i = chat.findIndex((c) => c.id === d.entry.id);
+      if (i >= 0) chat[i] = d.entry;
       renderChat();
     });
-    es.addEventListener("chat_reset", () => {
+    es.addEventListener("chat_reset", (e) => {
+      const d = JSON.parse(e.data || "{}");
+      if ((d.agent || "pm") !== agent) return;
       chat = [];
       renderChat();
     });
-    es.addEventListener("pm_mode", (e) => applyPmMode(JSON.parse(e.data)));
+    es.addEventListener("pm_mode", (e) => {
+      const d = JSON.parse(e.data);
+      if ((d.agent || "pm") === "pm") mainMode = d;
+      if ((d.agent || "pm") === agent) applyPmMode(d);
+    });
+    es.addEventListener("leads", (e) => {
+      leads = JSON.parse(e.data).leads || [];
+      if (agent !== "pm" && !leads.some((l) => l.id === agent)) switchAgent("pm");
+      renderAgents();
+    });
     // The PM asked to see the viewport: scene3d.js renders it and posts the pictures.
     es.addEventListener("ui_pane", (e) => {
       const { pane, open } = JSON.parse(e.data);
@@ -133,9 +161,13 @@
         reply({ error: err.message || String(err) });
       }
     });
-    es.addEventListener("memory", () => window.dispatchEvent(new Event("anvil-memory")));
+    es.addEventListener("memory", (e) => window.dispatchEvent(new CustomEvent("anvil-memory", { detail: JSON.parse(e.data || "{}") })));
     es.addEventListener("pm_status", (e) => {
       const st = JSON.parse(e.data);
+      const who = st.agent || "pm";
+      const l = leads.find((x) => x.id === who);
+      if (l && l.busy !== st.busy) (l.busy = st.busy), renderAgents();
+      if (who !== agent) return;
       busy = st.busy;
       $("#pm-status").textContent = st.text || "";
       $("#send").classList.toggle("hidden", busy);
@@ -159,8 +191,10 @@
     $("#rail3d").innerHTML = state.mode === "3d" ? railButtons("3d", state.tools, state.tool) : "";
     $("#undo").disabled = !state.canUndo;
     $("#redo").disabled = !state.canRedo;
-    $("#model").value = state.pm.model;
-    $("#effort").value = state.pm.effort;
+    if (agent === "pm") {
+      $("#model").value = state.pm.model;
+      $("#effort").value = state.pm.effort;
+    }
 
     // Modes: Web shows the page preview, 3D the viewport, the rest a placeholder.
     const isWeb = state.mode === "web";
@@ -283,7 +317,8 @@
     box.innerHTML =
       chat
         .map((c) => {
-          if (c.role === "user") return `<div class="msg user">${c.pointer ? `<div class="ptr">📍 ${esc(c.pointer.label || c.pointer.id)}</div>\n` : ""}${fmt(c.text)}</div>`;
+          if (c.role === "lead") return `<div class="msg lead"><div class="from">📨 ${esc(c.from || "A lead")} to the PM</div>${fmt(c.text)}</div>`;
+          if (c.role === "user") return `<div class="msg user ${c.from === "pm" ? "from-pm" : ""}">${c.from === "pm" ? `<div class="ptr">From the main PM</div>` : ""}${c.pointer ? `<div class="ptr">📍 ${esc(c.pointer.label || c.pointer.id)}</div>\n` : ""}${fmt(c.text)}</div>`;
           const chips = (c.actions || []).map((a) => `<span class="chip ${a.ok ? "" : "bad"} ${a.pc ? "pc" : ""}" title="${esc(a.input)}${a.error ? "\n" + esc(a.error) : ""}">${esc(a.name)}</span>`).join("");
           const body = c.text ? fmt(c.text) : c.error || !busy ? "" : '<span class="hint">…</span>';
           const approvals = (c.approvals || []).map(renderApproval).join("");
@@ -293,9 +328,50 @@
           const mediaHtml = shown.length ? `<div class="chat-media">${shown.map(chatMediaHtml).join("")}</div>` : "";
           return `<div class="msg pm">${body}${mediaHtml}${chips ? `<div class="chips">${chips}</div>` : ""}${seen}${approvals}${c.error ? `<div class="err">${esc(c.error)}</div>` : ""}<div class="model">${esc(c.model || "")}</div></div>`;
         })
-        .join("") || `<p class="hint">I'm your Project Manager. Click something in the page and tell me what you want changed, or ask for a whole new page. Everything I do is a step you can undo.</p>`;
+        .join("") || emptyHint();
     if (atBottom) box.scrollTop = box.scrollHeight;
   }
+
+  function emptyHint() {
+    const l = leads.find((x) => x.id === agent);
+    if (l) return `<p class="hint">I'm the lead for ${esc(l.name)}. I only work on this project, and I remember it separately from the main PM. Ask me anything about it; the main PM can hand me work too.</p>`;
+    return `<p class="hint">I'm your Project Manager. Click something in the page and tell me what you want changed, or ask for a whole new page. Everything I do is a step you can undo.${leads.length ? " Each project also has its own lead: pick one above to talk to it, or ask me to." : ""}</p>`;
+  }
+
+  // ---------- whose chat: the main PM or a project lead ----------
+  function renderAgents() {
+    const sel = $("#pm-agent");
+    const mark = (id, l) => (l?.waiting ? " ⏳" : l?.busy ? " ●" : unread.has(id) ? " •" : "");
+    sel.innerHTML = `<option value="pm">Main PM${mark("pm")}</option>` + leads.map((l) => `<option value="${esc(l.id)}">Lead: ${esc(l.name)}${mark(l.id, l)}</option>`).join("");
+    sel.value = agent;
+    sel.classList.toggle("hidden", !leads.length);
+    $("#pm-title").classList.toggle("hidden", !!leads.length);
+    const l = leads.find((x) => x.id === agent);
+    $("#pm-lead").classList.toggle("hidden", !l);
+    if (l) $("#pm-lead").innerHTML = `Project lead for <strong>${esc(l.name)}</strong>, locked to it. <span class="hint">${esc(l.root)}</span>`;
+  }
+  async function switchAgent(id) {
+    agent = id || "pm";
+    localStorage.setItem(AGENT_KEY, agent);
+    unread.delete(agent);
+    chat = [];
+    renderAgents();
+    renderChat();
+    try {
+      const j = await (await fetch(`api/chat?agent=${encodeURIComponent(agent)}`)).json();
+      if (j.error) return switchAgent("pm");
+      if (j.agent !== agent) return;
+      chat = j.display;
+      busy = j.busy;
+      $("#send").classList.toggle("hidden", busy);
+      $("#stop").classList.toggle("hidden", !busy);
+      $("#pm-status").textContent = busy ? "Working…" : "";
+      applyPmMode(j.mode);
+      renderChat();
+    } catch {}
+    window.dispatchEvent(new CustomEvent("anvil-memory", { detail: { agent, switched: true } }));
+  }
+  $("#pm-agent").onchange = (e) => switchAgent(e.target.value);
 
   // Pictures, sounds and clips the PM put in the chat. Click one to pop it out.
   function chatMediaHtml(m) {
@@ -356,6 +432,14 @@
   });
 
   function applyPmMode(info) {
+    if (info && agent !== "pm") {
+      $("#model").value = info.model;
+      $("#effort").value = info.effort;
+    } else if (S) {
+      $("#model").value = S.pm.model;
+      $("#effort").value = S.pm.effort;
+    }
+    const who = agent === "pm" ? "the PM" : `the ${leads.find((x) => x.id === agent)?.name || "project"} lead`;
     const full = !!info?.fullAccess;
     $("#full-access").classList.toggle("hidden", !full);
     $("#pm-access").classList.toggle("hidden", !full);
@@ -367,7 +451,7 @@
     const ap = info?.approval || "risky";
     $("#pm-approval").textContent = ap === "all" ? "asks before every command" : ap === "none" ? "never asks" : "asks only for risky steps";
     $("#allow-all").parentElement.classList.toggle("hidden", ap === "none");
-    $("#msg").placeholder = full ? (ap === "all" ? "Ask the PM… it can also work on this computer (you allow each command)" : "Ask the PM… it can also work on this computer") : "Ask the PM… (click the page first to point at something)";
+    $("#msg").placeholder = full ? (ap === "all" ? `Ask ${who}… it can also work on this computer (you allow each command)` : `Ask ${who}… it can also work on this computer`) : `Ask ${who}… (click the page first to point at something)`;
   }
   $("#allow-all").onchange = async (e) => {
     const on = e.target.checked;
@@ -375,7 +459,7 @@
       e.target.checked = false;
       return;
     }
-    const r = await fetch("api/pm/allow-all", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ on }) });
+    const r = await fetch("api/pm/allow-all", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ on, agent }) });
     if (!r.ok) {
       toast((await r.json()).error);
       e.target.checked = !on;
@@ -387,7 +471,7 @@
     if (!text || busy) return;
     await flushDoc(); // so the PM reads what the person just typed
     $("#msg").value = "";
-    const r = await fetch("api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, pointer }) });
+    const r = await fetch("api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, pointer, agent }) });
     if (!r.ok) {
       toast((await r.json()).error);
       $("#msg").value = text;
@@ -397,7 +481,7 @@
     renderPointer();
   }
   $("#send").onclick = sendMsg;
-  $("#stop").onclick = () => fetch("api/chat/stop", { method: "POST" });
+  $("#stop").onclick = () => fetch("api/chat/stop", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent }) });
   $("#msg").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -405,8 +489,8 @@
     }
   });
   $("#pm-clear").onclick = async () => {
-    if (!confirm("Clear the PM chat? The page and its history stay.")) return;
-    const r = await fetch("api/chat/clear", { method: "POST" });
+    if (!confirm(`Clear ${agent === "pm" ? "the PM" : "this lead's"} chat? The page and its history stay, and the chat stays searchable in memory.`)) return;
+    const r = await fetch("api/chat/clear", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent }) });
     if (!r.ok) toast((await r.json()).error);
   };
   // PM panel: docked on the right, resizable, width and open/closed kept between visits.
@@ -487,8 +571,14 @@
   });
   $("#undo").onclick = () => settle().then(() => act("undo"));
   $("#redo").onclick = () => settle().then(() => act("redo"));
-  $("#model").onchange = () => act("set_pm_model", { model: $("#model").value });
-  $("#effort").onchange = () => act("set_pm_model", { effort: $("#effort").value });
+  // The model picker sets the model of whoever's chat is open.
+  async function setModel(change) {
+    if (agent === "pm") return act("set_pm_model", change);
+    const r = await fetch("api/lead/model", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agent, ...change }) });
+    if (!r.ok) toast((await r.json()).error);
+  }
+  $("#model").onchange = () => setModel({ model: $("#model").value });
+  $("#effort").onchange = () => setModel({ effort: $("#effort").value });
   document.addEventListener("keydown", (e) => {
     const typing = ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
     if (typing || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z") return;
@@ -783,11 +873,12 @@
       $("#model").innerHTML = models.map((m) => `<option value="${m.id}">${m.label}</option>`).join("");
       if (S) $("#model").value = S.pm.model;
     });
-  fetch("api/chat")
+  fetch("api/leads")
     .then((r) => r.json())
     .then((j) => {
-      chat = j.display;
-      renderChat();
+      leads = j.leads || [];
+      if (agent !== "pm" && !leads.some((l) => l.id === agent)) agent = "pm";
+      switchAgent(agent);
     });
 
   // ---------- 3D scene list ----------
@@ -824,13 +915,14 @@
     pointer = p;
     renderPointer();
   }
-  window.AnvilStudio = { act, toast, setPointer, railButtons, pickTool, beforeUndo: (fn) => undoWaits.push(fn), getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
+  window.AnvilStudio = { agent: () => agent, agentName: () => (agent === "pm" ? "Main PM" : `${leads.find((x) => x.id === agent)?.name || agent} lead`), act, toast, setPointer, railButtons, pickTool, beforeUndo: (fn) => undoWaits.push(fn), getState: () => S, onState: (fn) => listeners.push(fn), onCapture: (fn) => (captureHandler = fn) };
 
   // Backend on the backend machine: show whether it's reachable.
   fetch("api/info")
     .then((r) => r.json())
     .then((info) => {
-      applyPmMode(info.pm);
+      mainMode = info.pm;
+      if (agent === "pm") applyPmMode(info.pm);
       if (!info.auth) $("#logout-form").classList.add("hidden");
       if (!info.backend) return;
       const pill = $("#backend");

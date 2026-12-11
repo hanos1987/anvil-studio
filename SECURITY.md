@@ -29,6 +29,16 @@ Please don't open a public issue for a security problem. Use GitHub's **private 
 - `data/` is git-ignored. Never commit `ANVIL_DATA` or copy it into a public repo. Delete files there (or use the Memory panel) to make the PM forget.
 - The after-turn memory pass sends the latest exchange to a small model on your own Claude account. `PM_MEMORY_UPKEEP=off` turns it off.
 
+## Private keys (🔑 panel)
+
+- Keys pasted into the panel are stored in one owner-only file (mode 600) outside the code and outside `ANVIL_DATA`: `/etc/anvil-studio.keys.json` as root, otherwise `~/.config/anvil-studio/keys.json`, or `STUDIO_KEYS_FILE`. Never point `STUDIO_KEYS_FILE` inside the repo.
+- The browser never gets a value back (only the last 4 characters), and the PM sees names only. Values are masked in chat, logs and memory, but a command the PM runs can still print one, so treat full access with keys loaded as handing those keys to the PM.
+- Anyone with the Studio password can use the keys through the PM. Revoke a key at its provider if you think it leaked.
+
+## Project leads
+
+- Each imported project gets its own lead (a second Claude) whose file tools are limited to that project and the media folder. Like the full-access risk rules, this is a guard, not a sandbox.
+
 ## The backend agent and `ALLOW_SCRIPTS`
 
 - The agent requires a shared bearer token (`AGENT_TOKEN`, 16+ characters, compared in constant time). Studio sends it as `BACKEND_TOKEN`.

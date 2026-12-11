@@ -142,6 +142,12 @@ body.resizing iframe, body.resizing #viewport { pointer-events: none; }
 .msg { max-width: 92%; padding: 8px 10px; border-radius: 10px; line-height: 1.45; white-space: pre-wrap; word-wrap: break-word; }
 .msg.user { align-self: flex-end; background: #2c3a55; }
 .msg.pm { align-self: flex-start; background: var(--panel2); }
+.msg.user.from-pm { align-self: flex-start; background: #2e2a45; border-left: 3px solid #8a7cff; }
+.msg.lead { align-self: stretch; background: #1d2a26; border-left: 3px solid #4fc39a; font-size: 13px; }
+.msg.lead .from { font-size: 11px; color: #8fe3c2; font-weight: 600; margin-bottom: 2px; }
+#pm-agent { max-width: 190px; font-weight: 600; }
+#pm-lead { padding: 5px 10px; font-size: 12px; background: rgba(79, 195, 154, 0.12); border-bottom: 1px solid rgba(79, 195, 154, 0.35); color: #bdeedb; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#pm-lead .hint { margin-left: 4px; }
 .msg .ptr { display: inline-block; font-size: 11px; background: rgba(47, 124, 255, 0.25); border-radius: 4px; padding: 1px 5px; margin-bottom: 4px; font-family: ui-monospace, Menlo, monospace; }
 .msg .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .msg .chip { font-size: 10.5px; font-family: ui-monospace, Menlo, monospace; background: #2a2a31; border-radius: 4px; padding: 1px 5px; color: #c7c7d1; }
@@ -403,3 +409,14 @@ body.mv-open { overflow: hidden; }
 #mem-text { flex: 1; min-height: 300px; background: var(--panel2); border: 1px solid var(--line); border-radius: 7px; padding: 10px; color: var(--text); font: 13px/1.45 ui-monospace, monospace; resize: none; }
 #mem-text.hidden, #mem-slug.hidden { display: none; }
 #mem-slug { width: 260px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; color: var(--text); }
+
+/* Private keys panel */
+#keys { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; }
+#keys.hidden { display: none; }
+.keys-box { height: auto; max-height: 90vh; width: min(820px, 94vw); }
+.keys-body { padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+.key-row { display: grid; grid-template-columns: minmax(140px, auto) 80px 1fr auto auto auto; gap: 8px; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.key-name { font-weight: 600; }
+.key-mask { font-family: monospace; color: var(--muted, #999); }
+.key-row input, #keys-add input { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; color: var(--text); min-width: 0; }
+#keys-add { display: grid; grid-template-columns: 1fr 1.4fr 1.2fr auto; gap: 8px; }

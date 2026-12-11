@@ -8,6 +8,8 @@ import Anthropic from "@anthropic-ai/sdk";
 import { query, createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { runActionRich, toolDefs } from "./registry.js";
+import { scopeProblem } from "./leadscope.js";
+import * as keys from "./keys.js";
 import * as web from "./web.js";
 import * as scene from "./scene.js";
 import * as docmod from "./doc.js";
@@ -50,7 +52,7 @@ export const PM_APPROVAL = approvalMode();
 const MEMORY_UPKEEP = !/^(0|off|false|no)$/i.test(process.env.PM_MEMORY_UPKEEP || "on");
 const MEMORY_MODEL = process.env.PM_MEMORY_MODEL || "claude-haiku-5-5";
 
-const SYSTEM = `You are the Project Manager (PM) inside Anvil Studio, a workspace where a person and you build things together, side by side. The person watches every change land live.
+const system = (role) => `You are ${role} inside Anvil Studio, a workspace where a person and you build things together, side by side. The person watches every change land live.
 
 How you work:
 - Your tools are the workspace's own commands. Anything the person can click, you can do with a tool. Changes you make show up instantly in their preview and in the history panel as named, undoable steps.
@@ -73,6 +75,29 @@ How you work:
 - App and CAD modes are placeholders; say so if asked to work in them.
 - Before you say you can't do something, check your tool list. Don't say you have no tool for something a command above covers.
 - Reply in a sentence or two: what you changed and anything they should look at. They can see the steps, so don't list every tool call.`;
+const SYSTEM = system("the Project Manager (PM)");
+
+// The main PM, once projects have leads.
+const LEADS_NOTE = `
+
+Project leads: every project brought into Studio gets its own Project Lead, a Claude locked to that project with its own memory. You're the main PM and work across all of them.
+- Hand project-specific work and questions to that project's lead with ask_lead (it does the work and answers you). list_leads and get_lead_status show who's there and what they're doing. Quick, cross-project or workspace-wide things you can still do yourself.
+- Leads write to you with report_to_pm; their messages come in under [Reports from project leads] in the person's next message. Read them and pass on what matters.
+- Keep your own memory project-level: the person's rules, how they work, cross-project decisions, and one short line per project. The details of each project live in its lead's memory, which you can't read; ask the lead.`;
+
+const leadNote = (p) => `
+
+You are the Project Lead for one project only: "${p.name}" (id ${p.id}), at ${p.root}. The main PM works across all projects; you work on this one.
+- You're locked to this project. Your project_* commands always work on "${p.name}" (you don't pass a project). Your memory holds this project alone. You can't see other projects or their memory.
+- Messages marked "From the main PM" come from the main PM, not the person. Do what it asks inside this project and answer it directly and briefly; your reply goes back to it.
+- Tell the main PM what it should know (a milestone, a blocker, a decision that affects other work) with report_to_pm. Don't report every small step.
+- The person can also talk to you directly in your own chat.
+- If you're asked about another project, say it belongs to that project's lead, and offer to pass the question to the main PM with report_to_pm.`;
+
+const leadFullNote = (p, assetDir) => `
+
+Full access is on, locked to this project: besides Studio's commands you have Claude Code's tools (Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, NotebookEdit, TodoWrite) on the person's computer, working in ${p.root}. File tools only reach ${p.root} and the media folder ${assetDir}; Bash commands that name paths outside them are blocked. Use paths relative to the project folder. If you need something outside it, ask the main PM with report_to_pm.
+${PM_APPROVAL === "none" ? "" : "- Risky steps (big deletes, services, installs, permissions, files with passwords or keys, git push or throwing away git changes) show in your chat with Allow and Deny and wait for the person's click. A denied call means no: don't retry it another way.\n"}- Never restart or stop anvil-studio itself.`;
 
 const LIMITED_NOTE = `
 
@@ -113,12 +138,25 @@ function fmtPointer(p, ws) {
   return `\nPointing at: ${web.describe(el)}${where}\nPath: ${info.path.join(" > ")}\nIts HTML:\n${info.html}`;
 }
 
+// Tools a lead doesn't get: managing leads, finding or importing other
+// projects, and the main PM's model setting.
+const NOT_FOR_LEADS = new Set(["project_find", "project_import", "project_list", "set_pm_model"]);
+
+// The main PM, or (with opts.project) one project's lead. Both are the same
+// agent with a different prompt, memory, tool list and reach.
 export class PM {
-  constructor(ws, dataDir, assetDir, broadcast) {
+  constructor(ws, dataDir, assetDir, broadcast, opts = {}) {
     this.ws = ws;
     this.assetDir = assetDir;
+    this.dataDir = dataDir;
+    this.id = opts.id || "pm";
+    this.project = opts.project || null; // set for a lead: { id, name, root }
+    this.hub = opts.hub || null;
+    this.memory = opts.memory || memory.main();
+    this.inbox = []; // main PM: lead reports waiting for its next turn
     this.file = path.join(dataDir, "chat.json");
-    this.broadcast = broadcast;
+    // Every event carries whose it is, so tabs show the right chat.
+    this.broadcast = (event, data) => broadcast(event, { ...data, agent: this.id });
     this.busy = false;
     this.abort = null;
     this.client = null;
@@ -127,30 +165,98 @@ export class PM {
       this.display = saved.display || [];
       this.api = saved.api || [];
       this.cliSession = saved.cliSession || null;
+      this.settings = saved.settings || {};
     } catch {
+      this.settings = {};
       this.display = [];
       this.api = [];
       this.cliSession = null;
     }
     // The CLI runs in an empty folder of its own, with no built-in tools.
-    this.cliDir = path.join(dataDir, "pm-cli");
+    this.cliDir = path.join(dataDir, this.project ? "cli" : "pm-cli");
     fs.mkdirSync(this.cliDir, { recursive: true });
     this.mcp = null;
     this.current = null; // pmEntry being written, so tool handlers can add chips
     this.allowAll = false; // full access: skip Allow/Deny until the chat is cleared or Studio restarts
     this.pending = new Map(); // approval id -> { resolve, entry, pmEntry }
-    this.logFile = path.join(dataDir, "pm-commands.log");
+    this.logFile = path.join(dataDir, this.project ? "commands.log" : "pm-commands.log");
     // Approvals left waiting when Studio stopped can't be answered any more.
     for (const e of this.display) for (const a of e.approvals || []) if (a.state === "pending") a.state = "expired";
   }
 
+  get isLead() {
+    return !!this.project;
+  }
+  get label() {
+    return this.isLead ? `${this.project.name} lead` : "PM";
+  }
+
+  // Model and effort: the main PM's live in the workspace (set_pm_model); a
+  // lead's in its own chat file, falling back to the main PM's until set.
+  modelCfg() {
+    const main = this.ws.state.pm;
+    if (!this.isLead) return { model: main.model, effort: main.effort };
+    return { model: this.settings.model || main.model, effort: this.settings.effort || main.effort, own: !!this.settings.model };
+  }
+  setModel({ model, effort }) {
+    if (!this.isLead) throw new Error("The main PM's model is set with set_pm_model.");
+    if (model !== undefined) {
+      if (model && !MODELS.some((m) => m.id === model)) throw new Error(`Model is one of ${MODELS.map((m) => m.id).join(", ")}.`);
+      this.settings.model = model || null;
+    }
+    if (effort !== undefined) this.settings.effort = effort || null;
+    this.save();
+    this.broadcast("pm_mode", this.modeInfo());
+    return this.modelCfg();
+  }
+
   modeInfo() {
-    return { backend: PM_BACKEND, fullAccess: FULL_ACCESS, workdir: FULL_ACCESS ? PM_WORKDIR : null, allowAll: this.allowAll, approval: PM_APPROVAL, user: os.userInfo().username, workdirProblem: FULL_ACCESS ? workdirProblem() : null };
+    const wd = this.isLead ? this.project.root : PM_WORKDIR;
+    return { backend: PM_BACKEND, fullAccess: FULL_ACCESS, workdir: FULL_ACCESS ? wd : null, allowAll: this.allowAll, approval: PM_APPROVAL, user: os.userInfo().username, workdirProblem: FULL_ACCESS ? this.workdirProblem() : null, lead: this.isLead ? { project: this.project.id, name: this.project.name } : null, ...this.modelCfg() };
+  }
+  workdirProblem() {
+    if (!this.isLead) return workdirProblem();
+    try {
+      fs.accessSync(this.project.root, fs.constants.R_OK | fs.constants.X_OK);
+      return null;
+    } catch {
+      return `The ${this.project.name} lead can't open its project folder ${this.project.root} (it was moved, or Studio's user can't read it). Import the project again from its new place.`;
+    }
+  }
+
+  // What a tool call runs with: a lead's own memory, and the hub for lead tools.
+  ctx() {
+    return { ws: this.ws, by: "pm", assetDir: this.assetDir, memory: this.memory, hub: this.hub, agent: this };
+  }
+  // The tools this agent gets. A lead's project_* commands lose their project
+  // argument: they always work on its own project.
+  toolList() {
+    return toolDefs({ withGroup: true })
+      .filter((t) => (this.isLead ? t.group !== "leads" && !NOT_FOR_LEADS.has(t.name) : t.group !== "lead" && (this.hub || t.group !== "leads")))
+      .map((t) => {
+        if (!this.isLead || !t.input_schema?.properties?.project) return t;
+        const props = { ...t.input_schema.properties };
+        delete props.project;
+        return { ...t, input_schema: { ...t.input_schema, properties: props, required: (t.input_schema.required || []).filter((r) => r !== "project") } };
+      })
+      .map(({ name, description, input_schema }) => ({ name, description, input_schema }));
+  }
+  pinArgs(name, args) {
+    if (this.isLead && name.startsWith("project_")) return { ...args, project: this.project.id };
+    return args;
+  }
+  systemText() {
+    if (this.isLead) {
+      const access = FULL_ACCESS ? leadFullNote(this.project, this.assetDir) : LIMITED_NOTE;
+      return system(`the Project Lead for "${this.project.name}"`) + leadNote(this.project) + access + keys.promptNote() + this.memory.promptBlock(`This memory is for "${this.project.name}" only.`);
+    }
+    const leads = this.hub?.size() ? LEADS_NOTE : "";
+    return SYSTEM + leads + (FULL_ACCESS ? FULL_NOTE : LIMITED_NOTE) + keys.promptNote() + this.memory.promptBlock(leads ? "Keep project details out: one line per project at most (its lead keeps the rest)." : "");
   }
 
   log(line) {
     try {
-      fs.appendFileSync(this.logFile, `${new Date().toISOString()} ${line.replace(/\n/g, "\\n")}\n`);
+      fs.appendFileSync(this.logFile, `${new Date().toISOString()} ${keys.redact(line).replace(/\n/g, "\\n")}\n`);
     } catch (err) {
       console.error("Couldn't write the PM command log:", err.message);
     }
@@ -198,7 +304,14 @@ export class PM {
   }
 
   save() {
-    fs.writeFileSync(this.file, JSON.stringify({ display: this.display, api: this.api, cliSession: this.cliSession }));
+    // Private key values never reach the disk here, only their names.
+    fs.writeFileSync(this.file, JSON.stringify(keys.redact({ display: this.display, api: this.api, cliSession: this.cliSession, settings: this.settings })));
+  }
+  // Swap key values for their names in an entry, keeping the same object.
+  clean(entry) {
+    const r = keys.redact(entry);
+    if (r !== entry) for (const k of Object.keys(r)) entry[k] = r[k];
+    return entry;
   }
 
   getClient() {
@@ -212,7 +325,7 @@ export class PM {
   }
 
   push(entry) {
-    const e = { id: Date.now() + Math.random(), at: new Date().toISOString(), ...entry };
+    const e = this.clean({ id: Date.now() + Math.random(), at: new Date().toISOString(), ...entry });
     this.display.push(e);
     this.save();
     this.broadcast("chat", { entry: e });
@@ -220,12 +333,13 @@ export class PM {
   }
 
   update(entry) {
+    this.clean(entry);
     this.save();
     this.broadcast("chat_update", { entry });
   }
 
   clear() {
-    memory.archiveChat(this.display); // kept whole, and still searchable
+    this.memory.archiveChat(this.display); // kept whole, and still searchable
     this.display = [];
     this.api = [];
     this.cliSession = null;
@@ -238,14 +352,31 @@ export class PM {
     this.abort?.abort();
   }
 
-  async send(text, pointer) {
-    if (this.busy) throw new Error("The PM is still working on the last message.");
+  // A lead's report to the main PM: shown in its chat now, and handed to it
+  // with the person's next message.
+  deliver(from, text) {
+    const e = this.push({ role: "lead", from, text });
+    this.inbox.push(e);
+    return e;
+  }
+
+  // from: "pm" when the main PM is writing to a lead. Returns the reply entry.
+  async send(text, pointer, { from = null } = {}) {
+    if (this.busy) throw new Error(`The ${this.label} is still working on the last message.`);
     this.busy = true;
     this.abort = new AbortController();
-    const userEntry = this.push({ role: "user", text, pointer: pointer?.id ? { id: pointer.id, label: pointer.label, kind: pointer.kind } : null });
-    const pmEntry = this.push({ role: "pm", text: "", actions: [], model: this.ws.state.pm.model });
+    this.broadcast("pm_status", { busy: true, text: "Working…" });
+    const userEntry = this.push({ role: "user", text, from, pointer: pointer?.id ? { id: pointer.id, label: pointer.label, kind: pointer.kind } : null });
+    const pmEntry = this.push({ role: "pm", text: "", actions: [], model: this.modelCfg().model });
 
-    const content = `${text}\n\n[Workspace right now]\n${this.ws.stateText()}${fmtPointer(pointer, this.ws)}`;
+    const reports = this.inbox.splice(0);
+    const inbox = reports.length ? `\n\n[Reports from project leads since your last turn]\n${reports.map((r) => `- ${r.from}: ${r.text}`).join("\n")}` : "";
+    text = keys.redact(text); // a key pasted in the chat goes to the model by name only
+    const said = from === "pm" ? `From the main PM: ${text}` : text;
+    // A lead sees its own project, not the list of all of them.
+    let st = this.ws.stateText();
+    if (this.isLead) st = st.split("\n").map((l) => (l.startsWith("Projects (") ? `Your project: ${this.project.id} "${this.project.name}" at ${this.project.root}` : l)).join("\n");
+    const content = `${said}${inbox}\n\n[Workspace right now]\n${st}${fmtPointer(pointer, this.ws)}`;
 
     try {
       if (PM_BACKEND === "cli") {
@@ -255,7 +386,7 @@ export class PM {
         this.save();
         await this.loop(pmEntry);
       }
-      if (!pmEntry.error) this.queueUpkeep(text, pmEntry);
+      if (!pmEntry.error) this.queueUpkeep(from === "pm" ? `(main PM) ${text}` : text, pmEntry);
     } catch (err) {
       const aborted = this.abort?.signal.aborted;
       if (!aborted) console.error("PM error:", err?.stack || err);
@@ -267,7 +398,9 @@ export class PM {
       this.current = null;
       this.status("");
       void userEntry;
+      this.hub?.changed();
     }
+    return pmEntry;
   }
 
   // ---- memory upkeep ----
@@ -279,7 +412,9 @@ export class PM {
       .catch((err) => this.log(`memory upkeep failed: ${err?.message || err}`));
   }
   async upkeep(ex) {
-    const prompt = memory.upkeepPrompt(ex);
+    const prompt = this.isLead
+      ? this.memory.upkeepPrompt({ ...ex, who: "lead", summary: `"${this.project.name}"`, scope: `Everything here is about "${this.project.name}".` })
+      : this.memory.upkeepPrompt({ ...ex, scope: this.hub?.size() ? "Keep this memory global: the person's rules and preferences, how they work, and decisions that span projects. For one project, keep at most a single line keyed \"project <name>\" saying where it stands; that project's lead keeps the details, so don't write notes about them." : "" });
     const system = "You update a project manager's memory file. Reply with one JSON object and nothing else.";
     let out = "";
     if (PM_BACKEND === "cli") {
@@ -293,7 +428,10 @@ export class PM {
       const r = await this.getClient().messages.create({ model: MEMORY_MODEL, max_tokens: 1500, system, messages: [{ role: "user", content: prompt }] });
       out = r.content.filter((b) => b.type === "text").map((b) => b.text).join("");
     }
-    this.log(memory.applyUpkeep(out));
+    const { log, summary } = this.memory.applyUpkeep(out);
+    this.log(log);
+    // A lead's one-line status goes on the main PM's cheat sheet.
+    if (summary && this.isLead) this.hub?.summarize(this, summary);
   }
 
   // ---- cli mode: Claude Agent SDK on a Claude subscription ----
@@ -302,14 +440,17 @@ export class PM {
   // exactly the workspace's commands and nothing else.
   getMcp() {
     if (this.mcp) return this.mcp;
-    const tools = toolDefs().map((t) =>
-      tool(t.name, t.description, z.fromJSONSchema(t.input_schema).shape, async (args) => {
+    const tools = this.toolList().map((t) =>
+      tool(t.name, t.description, z.fromJSONSchema(t.input_schema).shape, async (raw) => {
+        const args = this.pinArgs(t.name, raw);
         const pmEntry = this.current;
         if (this.abort?.signal.aborted) return { content: [{ type: "text", text: "Not run: the person pressed stop." }], isError: true };
         this.status(`Running ${t.name}…`);
         const chip = { name: t.name, input: summarize(args), ok: true };
         try {
-          const { text: out, images, media } = await runActionRich({ ws: this.ws, by: "pm", assetDir: this.assetDir }, t.name, args);
+          const r = await runActionRich(this.ctx(), t.name, args);
+          const { images, media } = r;
+          const out = keys.redact(r.text);
           if (images.length) chip.looks = images.map((i) => i.file);
           if (media.length) chip.media = media;
           return {
@@ -336,7 +477,7 @@ export class PM {
   }
 
   async loopCli(pmEntry, content) {
-    const { model, effort } = this.ws.state.pm;
+    const { model, effort } = this.modelCfg();
     const mcp = this.getMcp();
     this.current = pmEntry;
     this.status("Thinking…");
@@ -345,14 +486,18 @@ export class PM {
     // would make the CLI bill the API instead.
     const env = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: "anvil-studio" };
     delete env.ANTHROPIC_API_KEY;
+    // ask_lead can wait minutes for a lead's answer; don't let the tool call time out first.
+    if (!env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = String((Number(process.env.LEAD_ASK_WAIT_MS) || 600000) + 120000);
 
     let access;
+    // A lead's computer tools only reach its project folder and the media folder.
+    const outside = (name, args) => (this.isLead ? scopeProblem(name, args, { root: this.project.root, allow: [this.assetDir], deny: [this.dataDir, path.dirname(this.assetDir)] }) : null);
     if (FULL_ACCESS) {
-      const problem = workdirProblem();
+      const problem = this.workdirProblem();
       if (problem) throw Object.assign(new Error(problem), { studioMessage: true });
       access = {
         tools: PC_TOOLS,
-        cwd: PM_WORKDIR,
+        cwd: this.isLead ? this.project.root : PM_WORKDIR,
         permissionMode: "default",
         // PM_APPROVAL decides which calls wait for the person's Allow / Deny.
         hooks: {
@@ -363,6 +508,11 @@ export class PM {
                   const name = input.tool_name || "";
                   if (name.startsWith("mcp__")) return {};
                   const args = input.tool_input || {};
+                  const out = outside(name, args);
+                  if (out) {
+                    this.log(`BLOCKED (outside the project) ${name}: ${describeCall(name, args)}`);
+                    return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: out } };
+                  }
                   if (needsAsk(name, args)) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } };
                   this.log(`RAN ${name}: ${describeCall(name, args)}`);
                   return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
@@ -372,6 +522,8 @@ export class PM {
           ],
         },
         canUseTool: async (toolName, input, { signal }) => {
+          const out = outside(toolName, input);
+          if (out) return { behavior: "deny", message: out };
           if (toolName.startsWith("mcp__") || !needsAsk(toolName, input)) return { behavior: "allow", updatedInput: input };
           const reason = PM_APPROVAL === "risky" ? riskReason(toolName, input) || "" : "";
           const ok = await this.approve(pmEntry, toolName, input, signal, reason);
@@ -394,7 +546,7 @@ export class PM {
           model,
           effort,
           // The memory block is rebuilt every turn, so compaction can't lose it.
-          systemPrompt: SYSTEM + (FULL_ACCESS ? FULL_NOTE : LIMITED_NOTE) + memory.promptBlock(),
+          systemPrompt: this.systemText(),
           env,
           ...Object.fromEntries(Object.entries(access).filter(([k]) => k !== "extraAllowed")),
           mcpServers: { [MCP_NAME]: createSdkMcpServer({ name: MCP_NAME, version: "0.4.0", tools: mcp.tools }) },
@@ -471,13 +623,13 @@ export class PM {
   async loop(pmEntry) {
     const client = this.getClient();
     for (let step = 0; step < MAX_STEPS; step++) {
-      const { model, effort } = this.ws.state.pm;
+      const { model, effort } = this.modelCfg();
       this.status(step === 0 ? "Thinking…" : "Checking the result…");
       const params = {
         model,
         max_tokens: 16000,
-        system: SYSTEM + memory.promptBlock(),
-        tools: toolDefs(),
+        system: this.systemText(),
+        tools: this.toolList(),
         messages: this.api,
         output_config: { effort },
         cache_control: { type: "ephemeral" },
@@ -534,7 +686,9 @@ export class PM {
         this.status(`Running ${t.name}…`);
         const chip = { name: t.name, input: summarize(t.input), ok: true };
         try {
-          const { text: out, images, media } = await runActionRich({ ws: this.ws, by: "pm", assetDir: this.assetDir }, t.name, t.input);
+          const r = await runActionRich(this.ctx(), t.name, this.pinArgs(t.name, t.input));
+          const { images, media } = r;
+          const out = keys.redact(r.text);
           const txt = out.length > 20000 ? out.slice(0, 20000) + "\n… (truncated)" : out;
           if (images.length) chip.looks = images.map((i) => i.file);
           if (media.length) chip.media = media;

@@ -9,3 +9,5 @@ data/
 Thumbs.db
 *.zip
 /claude/
+keys.json
+*.keys.json

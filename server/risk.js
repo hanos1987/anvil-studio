@@ -20,6 +20,8 @@ const SECRET = [
   /(^|\/)\.claude(\.json|\/\.credentials\.json)$/,
   /^\/etc\/(shadow|gshadow|sudoers)/,
   /^\/etc\/anvil-[\w-]+\.env$/,
+  /^\/etc\/anvil-[\w.-]+\.keys\.json$/, // Studio's private keys
+  /(^|\/)anvil-studio\/keys\.json$/,
 ];
 
 const norm = (p) => String(p || "").replace(/\/+$/, "") || "/";

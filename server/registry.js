@@ -11,6 +11,7 @@ import * as viewer from "./viewer.js";
 import * as imagedoc from "./imagedoc.js";
 import * as airedraw from "./airedraw.js";
 import * as memory from "./memory.js";
+import * as keys from "./keys.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -43,6 +44,13 @@ function assetTag(asset) {
 }
 
 
+// The memory a command works on: a lead's own store, or the main PM's.
+const mem = (ctx) => ctx.memory || memory.main();
+const leadHub = (ctx) => {
+  if (!ctx.hub) throw new Error("Project leads aren't running.");
+  return ctx.hub;
+};
+
 function findProject(ws, key) {
   const list = ws.state.projects || [];
   const k = String(key || "").toLowerCase();
@@ -62,7 +70,7 @@ export const ACTIONS = [
     description: "Search your memory: the cheat sheet, the notes and every chat (this one and cleared ones) for a few words. Gives refs to read with memory_read. Use it before answering about earlier work, decisions or anything the person mentions from before.",
     input_schema: obj({ query: str("A few words to look for"), limit: num("Most results, default 8") }, ["query"]),
     run: (ctx, a) => {
-      const hits = memory.search(a.query, a.limit || 8);
+      const hits = mem(ctx).search(a.query, a.limit || 8);
       if (!hits.length) return `Nothing in memory matches "${a.query}". Try other words.`;
       return hits.map((h) => `${h.ref} (${h.when || "?"}): ${h.snippet}`).join("\n");
     },
@@ -72,28 +80,28 @@ export const ACTIONS = [
     group: "memory",
     description: "Read from memory by ref: a note's name (or note:name), sheet:m3 for a cheat-sheet line and its note, or chat:<name>#<n> for that part of an old chat (from memory_search).",
     input_schema: obj({ ref: str("Note name or a ref from memory_search") }, ["ref"]),
-    run: (ctx, a) => memory.read(a.ref),
+    run: (ctx, a) => mem(ctx).read(a.ref),
   },
   {
     name: "memory_write",
     group: "memory",
     description: "Save details in a memory note (markdown, one note per topic): decisions and why, facts, numbers, file names, what's left to do. append adds to the end; otherwise the note is replaced, so read it first. Point a cheat-sheet line at it with cheat_sheet_update note.",
     input_schema: obj({ note: str("Short name, like camera-rig"), title: str("Title for a new note"), content: str("Markdown"), append: { type: "boolean", description: "Add to the end instead of replacing" } }, ["note", "content"]),
-    run: (ctx, a) => `Saved note ${memory.writeNote(a)}.`,
+    run: (ctx, a) => `Saved note ${mem(ctx).writeNote(a)}.`,
   },
   {
     name: "memory_delete_note",
     group: "memory",
     description: "Delete a memory note. Only when the person asks.",
     input_schema: obj({ note: str("Note name") }, ["note"]),
-    run: (ctx, a) => `Deleted note ${memory.deleteNote(a.note)}.`,
+    run: (ctx, a) => `Deleted note ${mem(ctx).deleteNote(a.note)}.`,
   },
   {
     name: "cheat_sheet_update",
     group: "memory",
     description: "Add or change a line on the cheat sheet that's in your prompt every turn (matched by id, or by key). Keep it terse: key is 2-4 words, text under 120 characters, just enough to know the topic exists; details go in a note. kind: topic, decision, rule (a standing instruction in the person's own words) or todo. pin keeps a line when space runs out. remove takes a line off (rules and pinned lines only the person can remove).",
     input_schema: obj({ id: str("Line id like m3, to change it"), key: str("2-4 words"), text: str("Under 120 characters"), kind: str("Kind", { enum: ["topic", "decision", "rule", "todo"] }), note: str("Note name with the details"), pin: { type: "boolean", description: "Keep it when space runs out" }, remove: { type: "boolean", description: "Take the line off" } }),
-    run: (ctx, a) => memory.updateLine(a, ctx.by),
+    run: (ctx, a) => mem(ctx).updateLine(a, ctx.by),
   },
   // ---- Workspace ----
   {
@@ -328,6 +336,73 @@ export const ACTIONS = [
         { coalesce: "doc-typing" },
       );
       return "saved";
+    },
+  },
+
+  // ---- Private keys: names only; the values never come back ----
+  {
+    name: "keys_list",
+    group: "workspace",
+    description: "List the private keys the person saved in the Keys panel (API keys and tokens): their names and notes, never the values. Commands get each as an environment variable by that name.",
+    input_schema: obj({}),
+    run: () => {
+      const l = keys.list({ last4: false });
+      return l.length
+        ? l.map((k) => `${k.name}${k.note ? ` (${k.note})` : ""}${k.active ? "" : ": not in use, the env file sets this name"}`).join("\n") + "\n\nUse them by name in commands ($NAME). Don't print them."
+        : "No private keys saved. The person adds them in the 🔑 Keys panel.";
+    },
+  },
+
+  // ---- Project leads: one Claude per project, and the line between them and the main PM ----
+  {
+    name: "list_leads",
+    group: "leads",
+    description: "List the project leads (one per project brought into Studio): what each is doing, its model and the last thing it said.",
+    input_schema: obj({}),
+    run: (ctx) => leadHub(ctx).status(),
+  },
+  {
+    name: "ask_lead",
+    group: "leads",
+    description:
+      "Give a project's lead a task or a question. The lead works inside its own project, with its own memory, and its answer comes back to you here. wait: false sends it and goes on; the answer then comes as a report. Use this for project-specific work instead of doing it yourself.",
+    input_schema: obj({ project: str("Project id or name"), message: str("What the lead should do or answer, with the context it needs"), wait: { type: "boolean", description: "Wait for the answer (default true)" } }, ["project", "message"]),
+    run: (ctx, a) => leadHub(ctx).ask(a.project, a.message, { wait: a.wait !== false, from: ctx.by === "you" ? null : "pm" }),
+  },
+  {
+    name: "get_lead_status",
+    group: "leads",
+    description: "One lead's status: busy or idle, model, the last thing it said and the latest messages between you and it.",
+    input_schema: obj({ project: str("Project id or name") }, ["project"]),
+    run: (ctx, a) => leadHub(ctx).status(a.project),
+  },
+  {
+    name: "set_lead_model",
+    group: "leads",
+    description: "Change which model (and effort) runs one project's lead. Leave model empty to use the main PM's model again.",
+    input_schema: obj(
+      {
+        project: str("Project id or name"),
+        model: str("Model id, or empty for the main PM's", { enum: ["", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"] }),
+        effort: str("Effort level", { enum: ["", "low", "medium", "high", "xhigh", "max"] }),
+      },
+      ["project"],
+    ),
+    run: (ctx, a) => {
+      const lead = leadHub(ctx).find(a.project);
+      const cfg = lead.setModel({ model: a.model, effort: a.effort });
+      leadHub(ctx).changed();
+      return `The ${lead.project.name} lead runs ${cfg.model}${cfg.own ? "" : " (the main PM's model)"}, effort ${cfg.effort}.`;
+    },
+  },
+  {
+    name: "report_to_pm",
+    group: "lead",
+    description: "Send the main PM a message: a milestone, a blocker, a decision that touches other work, or a question for it. It reads it with the person's next message. Don't report every small step.",
+    input_schema: obj({ message: str("What the main PM should know") }, ["message"]),
+    run: (ctx, a) => {
+      if (!ctx.agent?.isLead) throw new Error("Only a project lead reports to the main PM.");
+      return leadHub(ctx).report(ctx.agent, a.message);
     },
   },
 
@@ -1577,8 +1652,9 @@ export async function runAction(ctx, name, input = {}) {
 }
 
 // The PM's tool list, built from the registry.
-export function toolDefs() {
-  return ACTIONS.filter((a) => a.group !== "internal").map(({ name, description, input_schema }) => ({ name, description, input_schema }));
+// withGroup keeps each tool's group, for picking a lead's tools.
+export function toolDefs({ withGroup = false } = {}) {
+  return ACTIONS.filter((a) => a.group !== "internal").map(({ name, group, description, input_schema }) => (withGroup ? { name, group, description, input_schema } : { name, description, input_schema }));
 }
 
 export function catalog() {

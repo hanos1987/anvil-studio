@@ -12,7 +12,9 @@ import * as viewer from "./viewer.js";
 import * as imagedoc from "./imagedoc.js";
 import * as airedraw from "./airedraw.js";
 import * as memory from "./memory.js";
+import * as keys from "./keys.js";
 import { workdirProblem, PM, MODELS, PM_BACKEND, FULL_ACCESS, PM_WORKDIR, PM_APPROVAL } from "./pm.js";
+import { LeadHub } from "./leads.js";
 import * as web from "./web.js";
 import { makeAuth } from "./auth.js";
 import { backendConfigured } from "./backend.js";
@@ -42,8 +44,20 @@ viewer.setup({ broadcast, clients: () => clients.size, dir: path.join(dataDir, "
 viewer.prune();
 imagedoc.setup({ broadcast, clients: () => clients.size, dir: path.join(dataDir, "images") });
 const ws = new Workspace(dataDir);
-const pm = new PM(ws, dataDir, assetDir, broadcast);
-memory.setup({ dir: path.join(dataDir, "memory"), broadcast, current: () => pm.display });
+// Private keys load first, so everything after sees them in its environment.
+keys.setup({ broadcast });
+// The main PM's memory comes first: the PM and the leads use it.
+let pm = null;
+memory.setup({ dir: path.join(dataDir, "memory"), broadcast, current: () => pm?.display || [] });
+pm = new PM(ws, dataDir, assetDir, broadcast);
+// One lead per project, each locked to it, with its own chat and memory.
+const hub = new LeadHub({ ws, dataDir, assetDir, broadcast, pm });
+// Which chat a request is for: "pm" (the main PM) or a project id.
+function agentOf(id) {
+  const a = hub.agent(id);
+  if (!a) throw Object.assign(new Error("That project lead doesn't exist."), { status: 404 });
+  return a;
+}
 let stateTimer = null;
 ws.on("change", () => {
   // Coalesce bursts of changes into one push.
@@ -181,23 +195,41 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && p === "/api/actions") return send(res, 200, catalog());
     if (req.method === "GET" && p === "/api/models") return send(res, 200, MODELS);
     if (req.method === "GET" && p === "/api/info") return send(res, 200, { backend: backendConfigured(), auth: auth.enabled, pm: pm.modeInfo() });
-    // The Memory panel reads here; its edits go through the memory_* commands.
-    if (req.method === "GET" && p === "/api/memory") return send(res, 200, memory.overview());
+    // Private keys: the browser can add, replace and delete them, and sees
+    // names and last 4 characters, never a value.
+    if (req.method === "GET" && p === "/api/keys") return send(res, 200, { keys: keys.list() });
+    if (req.method === "POST" && (p === "/api/keys" || p === "/api/keys/delete" || p === "/api/keys/note")) {
+      const { name, value, note } = await readJson(req);
+      try {
+        const n = p === "/api/keys/delete" ? keys.remove(name) : p === "/api/keys/note" ? (keys.setNote(name, note), keys.checkName(name)) : keys.set(name, value, note);
+        return send(res, 200, { ok: true, name: n, keys: keys.list() });
+      } catch (err) {
+        return send(res, 400, { ok: false, error: err.message });
+      }
+    }
+    if (req.method === "GET" && p === "/api/leads") return send(res, 200, { leads: hub.list() });
+    // The Memory panel reads here (the main PM's, or ?agent=<project id> for a
+    // lead's); its edits go through the memory_* commands.
+    const agentQ = url.searchParams.get("agent") || "pm";
+    if (req.method === "GET" && p === "/api/memory") return send(res, 200, { ...agentOf(agentQ).memory.overview(), agent: agentQ });
     if (req.method === "GET" && p === "/api/memory/read") {
       try {
-        return send(res, 200, { ok: true, text: memory.read(url.searchParams.get("ref") || "") });
+        return send(res, 200, { ok: true, text: agentOf(agentQ).memory.read(url.searchParams.get("ref") || "") });
       } catch (err) {
         return send(res, 404, { ok: false, error: err.message });
       }
     }
     if (req.method === "GET" && p === "/api/memory/search") {
       try {
-        return send(res, 200, { ok: true, hits: memory.search(url.searchParams.get("q") || "", 20) });
+        return send(res, 200, { ok: true, hits: agentOf(agentQ).memory.search(url.searchParams.get("q") || "", 20) });
       } catch (err) {
         return send(res, 400, { ok: false, error: err.message });
       }
     }
-    if (req.method === "GET" && p === "/api/chat") return send(res, 200, { display: pm.display, busy: pm.busy });
+    if (req.method === "GET" && p === "/api/chat") {
+      const a = agentOf(agentQ);
+      return send(res, 200, { agent: a.id, display: a.display, busy: a.busy, mode: a.modeInfo() });
+    }
     if (req.method === "GET" && p === "/api/source") return send(res, 200, web.stripIds(ws.state.web.html), "text/plain; charset=utf-8");
     if (req.method === "GET" && (p === "/api/doc/export.md" || p === "/api/doc/export.html")) {
       const md = p.endsWith(".md");
@@ -213,8 +245,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && p === "/api/events") {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
       res.write(`event: state\ndata: ${JSON.stringify(ws.publicState())}\n\n`);
-      res.write(`event: pm_status\ndata: ${JSON.stringify({ busy: pm.busy, text: pm.busy ? "Working…" : "" })}\n\n`);
-      res.write(`event: pm_mode\ndata: ${JSON.stringify(pm.modeInfo())}\n\n`);
+      res.write(`event: pm_status\ndata: ${JSON.stringify({ busy: pm.busy, text: pm.busy ? "Working…" : "", agent: "pm" })}\n\n`);
+      res.write(`event: pm_mode\ndata: ${JSON.stringify({ ...pm.modeInfo(), agent: "pm" })}\n\n`);
+      res.write(`event: leads\ndata: ${JSON.stringify({ leads: hub.list() })}\n\n`);
       clients.add(res);
       const ping = setInterval(() => res.write(": ping\n\n"), 25000);
       req.on("close", () => {
@@ -226,9 +259,10 @@ const server = http.createServer(async (req, res) => {
 
     // Every UI control goes through here, by name, same as the PM's tools.
     if (req.method === "POST" && p === "/api/action") {
-      const { name, input } = await readJson(req);
+      const { name, input, agent } = await readJson(req);
       try {
-        const result = await runAction({ ws, by: "you", assetDir }, name, input || {});
+        // agent: whose memory a memory_* command works on (the Memory panel).
+        const result = await runAction({ ws, by: "you", assetDir, hub, memory: agentOf(agent).memory, agent: agentOf(agent) }, name, input || {});
         return send(res, 200, { ok: true, result });
       } catch (err) {
         return send(res, 400, { ok: false, error: err.message });
@@ -236,10 +270,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && p === "/api/chat") {
-      const { text, pointer } = await readJson(req);
+      const { text, pointer, agent } = await readJson(req);
       if (!text?.trim()) return send(res, 400, { error: "Empty message" });
-      if (pm.busy) return send(res, 409, { error: "The PM is still working on the last message." });
-      pm.send(text.trim(), pointer).catch((err) => console.error(err));
+      const a = agentOf(agent);
+      if (a.busy) return send(res, 409, { error: `The ${a.label} is still working on the last message.` });
+      a.send(text.trim(), pointer).catch((err) => console.error(err));
       return send(res, 202, { ok: true });
     }
     // The viewport's answer to a viewport_look request (a rendered picture).
@@ -286,22 +321,37 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && p === "/api/chat/approve") {
       const { id, allow, all } = await readJson(req);
-      if (!pm.decide(String(id || ""), !!allow, { all: !!all })) return send(res, 404, { error: "That request isn't waiting any more." });
+      // Approval ids are unique, so look in every chat.
+      if (![pm, ...hub.all()].some((a) => a.decide(String(id || ""), !!allow, { all: !!all }))) return send(res, 404, { error: "That request isn't waiting any more." });
       return send(res, 200, { ok: true });
     }
     if (req.method === "POST" && p === "/api/pm/allow-all") {
       if (!FULL_ACCESS) return send(res, 400, { error: "Full access is off." });
-      const { on } = await readJson(req);
-      pm.setAllowAll(!!on);
-      return send(res, 200, pm.modeInfo());
+      const { on, agent } = await readJson(req);
+      const a = agentOf(agent);
+      a.setAllowAll(!!on);
+      return send(res, 200, a.modeInfo());
     }
     if (req.method === "POST" && p === "/api/chat/stop") {
-      pm.stop();
+      agentOf((await readJson(req)).agent).stop();
       return send(res, 200, { ok: true });
     }
+    if (req.method === "POST" && p === "/api/lead/model") {
+      const { agent, model, effort } = await readJson(req);
+      const a = agentOf(agent);
+      if (!a.isLead) return send(res, 400, { error: "The main PM's model is set in the workspace." });
+      try {
+        a.setModel({ model, effort });
+        hub.changed();
+        return send(res, 200, a.modeInfo());
+      } catch (err) {
+        return send(res, 400, { error: err.message });
+      }
+    }
     if (req.method === "POST" && p === "/api/chat/clear") {
-      if (pm.busy) return send(res, 409, { error: "Stop the PM first." });
-      pm.clear();
+      const a = agentOf((await readJson(req)).agent);
+      if (a.busy) return send(res, 409, { error: `Stop the ${a.label} first.` });
+      a.clear();
       return send(res, 200, { ok: true });
     }
 
@@ -318,8 +368,8 @@ const server = http.createServer(async (req, res) => {
 
     send(res, 404, { error: "Not found" });
   } catch (err) {
-    console.error(err);
-    send(res, 500, { error: err.message });
+    if (!err.status) console.error(err);
+    send(res, err.status || 500, { error: err.message });
   }
 });
 

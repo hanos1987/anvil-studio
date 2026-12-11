@@ -144,8 +144,9 @@
   <div id="pm">
     <div id="pm-resize" title="Drag to resize"></div>
     <div class="pm-head">
-      <strong>PM</strong>
-      <select id="model" title="Model that runs the PM"></select>
+      <strong id="pm-title">PM</strong>
+      <select id="pm-agent" class="hidden" title="Talk to the main PM or one project's lead"></select>
+      <select id="model" title="Model for this chat (the main PM, or this lead)"></select>
       <select id="effort" title="Effort">
         <option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option>
       </select>
@@ -154,6 +155,7 @@
       <button id="pm-clear" class="icon" title="Clear the chat (it stays in memory search)">⌫</button>
       <button id="pm-min" class="icon" title="Hide the PM panel">⇥</button>
     </div>
+    <div id="pm-lead" class="hidden"></div>
     <div id="pm-access" class="hidden">
       <span>⚠ Full access to this PC · <code id="pm-workdir"></code> · <span id="pm-approval"></span></span>
       <label title="Run even risky steps without asking until you clear the chat or Studio restarts"><input type="checkbox" id="allow-all"> Allow all this session</label>
@@ -178,6 +180,7 @@
   <script src="static/imageengine.js"></script>
   <script src="static/imageedit.js"></script>
   <script src="static/memory.js"></script>
+  <script src="static/keys.js"></script>
   <script type="module" src="static/scene3d.js"></script>
   <script type="module" src="static/modelpreview.js"></script>
 </body>
