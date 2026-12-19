@@ -1,5 +1,7 @@
 # Anvil Studio
 
+> **Anvil Studio has moved into Anvil.** Studio's modes (Doc, Web, Image, 3D and more) are now part of Anvil: https://github.com/hanos1987/anvil. This repository is archived and no longer updated.
+
 An AI-driven multimedia workspace in your browser. You and the Project Manager (PM), a Claude-powered agent docked on the right, build documents, web pages, images and 3D scenes side by side. Every button is a named command that both you and the PM can call, so the PM can do anything you can.
 
 > **Early and experimental.** Expect rough edges. Read [SECURITY.md](SECURITY.md) before exposing an instance to a network.
